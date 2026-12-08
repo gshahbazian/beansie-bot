@@ -1,0 +1,620 @@
+import { randomUUID } from "node:crypto";
+import {
+  clampThinkingLevel,
+  createAssistantMessageEventStream,
+  createProvider,
+  getCurrentSystemPrompt,
+  getCurrentTools,
+  lazyStream,
+} from "@earendil-works/pi-ai";
+import { estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { Cause, Data, Effect, Exit, Fiber, Match, Option, Schema, Stream } from "effect";
+import { ChildProcess } from "effect/process";
+import type {
+  Api,
+  AssistantMessage,
+  AssistantMessageEventStream,
+  ImageContent,
+  Message,
+  Model,
+  Provider,
+  SimpleStreamOptions,
+  TextContent,
+  ThinkingContent,
+  ToolCall,
+  TranscriptContext,
+} from "@earendil-works/pi-ai";
+import type { ChildProcessSpawner } from "effect/process";
+
+import type { CliToolStatus } from "./status.ts";
+
+const CLI_API = "cli";
+const DEFAULT_MODEL_ID = "default";
+const MAX_DETAIL_CHARS = 200;
+const KILL_GRACE = "3 seconds";
+const OUTPUT_DRAIN_GRACE = "1 second";
+const EXIT_GRACE = "5 seconds";
+const MAX_STDERR_CHARS = 2000;
+const PROMPT_TAG =
+  /<(?=\/?(?:conversation_history|latest_user_message|user|assistant|tool_result|system_instructions)\b)/giu;
+
+export const CliRequest = Schema.Struct({
+  model: Schema.String,
+  effort: Schema.UndefinedOr(Schema.String),
+  systemPrompt: Schema.String,
+  prompt: Schema.String,
+  cwd: Schema.String,
+  toolsEnabled: Schema.Boolean,
+});
+
+export type CliRequest = typeof CliRequest.Type;
+
+export interface CliTurnGrant {
+  readonly cwd: string;
+  readonly turn: Pick<CliToolStatus, "conversationId" | "submissionIds">;
+}
+
+type AuthorizedCliRequest = CliRequest & CliTurnGrant;
+
+const authorizedRequests = new WeakMap<object, AuthorizedCliRequest>();
+
+export const authorizeCliRequest = (request: CliRequest, grant: CliTurnGrant) => {
+  const authorized = { ...request, ...grant };
+  authorizedRequests.set(authorized, authorized);
+  return authorized;
+};
+
+const consumeAuthorization = (payload: unknown) => {
+  if (typeof payload !== "object" || payload === null) {
+    return undefined;
+  }
+  const authorized = authorizedRequests.get(payload);
+  authorizedRequests.delete(payload);
+  return authorized;
+};
+
+export const OptionalText = Schema.optional(Schema.NullOr(Schema.String));
+export const OptionalCount = Schema.optional(Schema.NullOr(Schema.Number));
+
+export interface CliInvocation {
+  readonly args: ReadonlyArray<string>;
+  readonly stdin: string;
+}
+
+export interface CliUsage {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly reasoning: number;
+}
+
+export type CliEvent = Data.TaggedEnum<{
+  readonly TextDelta: { readonly text: string };
+  readonly ThinkingDelta: { readonly text: string };
+  readonly BlockEnd: Record<never, never>;
+  readonly ToolUse: {
+    readonly callId: string | undefined;
+    readonly name: string;
+    readonly detail: string;
+  };
+  readonly UsageReported: { readonly usage: CliUsage };
+  readonly Finished: { readonly reason: "stop" | "length"; readonly text: string };
+  readonly Failed: { readonly message: string };
+}>;
+
+export const CliEvent = Data.taggedEnum<CliEvent>();
+
+export interface CliAdapter {
+  readonly id: string;
+  readonly name: string;
+  readonly models: ReadonlyArray<Model<Api>>;
+  readonly invocation: (request: CliRequest) => CliInvocation;
+  readonly parseLine: (line: string) => ReadonlyArray<CliEvent>;
+}
+
+type CliRunFork = (
+  effect: Effect.Effect<void, CliProcessError, ChildProcessSpawner.ChildProcessSpawner>,
+  options?: Effect.RunOptions,
+) => Fiber.Fiber<void, CliProcessError>;
+
+export interface CliProviderOptions {
+  readonly binary: string;
+  readonly defaultCwd: string;
+  readonly runFork: CliRunFork;
+  readonly onToolUse: (status: CliToolStatus) => void;
+}
+
+class CliProcessError extends Data.TaggedError("CliProcessError")<{
+  readonly message: string;
+  readonly stderr: string;
+}> {}
+
+export const toCliModel = (provider: string, model: Model<Api>, id = model.id): Model<Api> => ({
+  id,
+  name: model.name,
+  api: CLI_API,
+  provider,
+  baseUrl: "",
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  reasoning: model.reasoning,
+  thinkingLevelMap: { ...model.thinkingLevelMap, minimal: "low" },
+  contextWindow: model.contextWindow,
+  maxTokens: model.maxTokens,
+});
+
+export const toDefaultCliModel = (provider: string, reference: Model<Api>): Model<Api> => ({
+  ...toCliModel(provider, reference, DEFAULT_MODEL_ID),
+  name: "CLI default",
+  reasoning: true,
+  thinkingLevelMap: {
+    minimal: "low",
+    low: "low",
+    medium: "medium",
+    high: "high",
+    xhigh: "xhigh",
+    max: "max",
+  },
+});
+
+export const isCliModel = (model: { readonly api: Api }) => model.api === CLI_API;
+
+export const modelArgs = (request: CliRequest) =>
+  request.model === DEFAULT_MODEL_ID ? [] : ["--model", request.model];
+
+const escapePromptTags = (text: string) => text.replaceAll(PROMPT_TAG, "&lt;");
+
+const renderBlock = (block: TextContent | ThinkingContent | ImageContent | ToolCall) => {
+  switch (block.type) {
+    case "text":
+      return block.text;
+    case "image":
+      return `[image omitted: ${block.mimeType}]`;
+    case "toolCall":
+      return `[called tool ${block.name} with ${JSON.stringify(block.arguments)}]`;
+    case "thinking":
+      return "";
+  }
+};
+
+const renderContent = (content: Exclude<Message, { role: "system" }>["content"]) => {
+  if (typeof content === "string") {
+    return escapePromptTags(content);
+  }
+  const blocks = content.map(renderBlock).filter((text) => text !== "");
+  return escapePromptTags(blocks.join("\n"));
+};
+
+const truncate = (text: string, maxChars: number) => {
+  if (text.length <= maxChars) {
+    return text;
+  }
+  return `${text.slice(0, maxChars)}\n[${text.length - maxChars} more characters truncated]`;
+};
+
+const renderTurn = (message: Message, maxToolResultChars: number) => {
+  switch (message.role) {
+    case "system":
+      return [];
+    case "toolResult": {
+      const text = truncate(renderContent(message.content), maxToolResultChars);
+      return [`<tool_result>\n${text}\n</tool_result>`];
+    }
+    case "user":
+    case "assistant": {
+      const text = renderContent(message.content);
+      if (text === "") {
+        return [];
+      }
+      return [`<${message.role}>\n${text}\n</${message.role}>`];
+    }
+  }
+};
+
+export const renderHistory = (
+  messages: ReadonlyArray<Message>,
+  maxToolResultChars = Number.POSITIVE_INFINITY,
+) => {
+  const turns = messages.flatMap((message) => renderTurn(message, maxToolResultChars));
+  if (turns.length === 0) {
+    return "";
+  }
+  return `<conversation_history>\n${turns.join("\n")}\n</conversation_history>`;
+};
+
+const renderRequest = (latest: Message | undefined) => {
+  if (latest?.role !== "user") {
+    return "Continue the conversation from where the history ends.";
+  }
+  return `<latest_user_message>\n${renderContent(latest.content)}\n</latest_user_message>\n\nReply to the latest user message.`;
+};
+
+export const renderPrompt = (context: TranscriptContext) => {
+  const turns = context.messages.filter((message) => message.role !== "system");
+  const latest = turns.at(-1);
+  const history = renderHistory(latest?.role === "user" ? turns.slice(0, -1) : turns);
+  return [history, renderRequest(latest)].filter((section) => section !== "").join("\n\n");
+};
+
+export const withSystemBlock = (request: CliRequest) => {
+  if (request.systemPrompt === "") {
+    return request.prompt;
+  }
+  return `<system_instructions>\n${request.systemPrompt}\n</system_instructions>\n\n${request.prompt}`;
+};
+
+const resolveEffort = (model: Model<Api>, options: SimpleStreamOptions | undefined) => {
+  if (options?.reasoning === undefined || !model.reasoning) {
+    return undefined;
+  }
+  const level = clampThinkingLevel(model, options.reasoning);
+  if (level === "off") {
+    return undefined;
+  }
+  return model.thinkingLevelMap?.[level] ?? level;
+};
+
+const buildRequest = async (
+  model: Model<Api>,
+  context: TranscriptContext,
+  options: SimpleStreamOptions | undefined,
+  defaultCwd: string,
+) => {
+  const request: CliRequest = {
+    model: model.id,
+    effort: resolveEffort(model, options),
+    systemPrompt: getCurrentSystemPrompt(context.messages),
+    prompt: renderPrompt(context),
+    cwd: defaultCwd,
+    toolsEnabled: getCurrentTools(context.messages).length > 0,
+  };
+  const authorized = consumeAuthorization(await options?.onPayload?.(request, model));
+  if (authorized === undefined) {
+    throw new Error("CLI models only run inside an authorized session turn");
+  }
+  return authorized;
+};
+
+type CliOutcome = Data.TaggedEnum.Value<CliEvent, "Finished" | "Failed">;
+
+interface CliFailure {
+  readonly message: string;
+  readonly stderr: string;
+}
+
+const withoutWhitespace = (text: string) => text.replaceAll(/\s+/gu, "");
+
+class MessageWriter {
+  readonly #stream: AssistantMessageEventStream;
+  readonly #message: AssistantMessage;
+  readonly #promptTokens: number;
+  #open: TextContent | ThinkingContent | undefined;
+  readonly #cliName: string;
+  #outcome: CliOutcome | undefined;
+  #sawToolUse = false;
+
+  constructor(
+    stream: AssistantMessageEventStream,
+    model: Model<Api>,
+    request: CliRequest,
+    cliName: string,
+  ) {
+    this.#cliName = cliName;
+    this.#stream = stream;
+    this.#promptTokens = estimateTextTokens(request.systemPrompt + request.prompt);
+    this.#message = {
+      role: "assistant",
+      content: [],
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "pending",
+      timestamp: Date.now(),
+    };
+    if (request.effort !== undefined) {
+      this.#message.providerThinkingLevel = request.effort;
+    }
+    stream.push({ type: "start", partial: this.#message });
+  }
+
+  write(event: CliEvent) {
+    CliEvent.$match(event, {
+      TextDelta: ({ text }) => this.#appendText(text),
+      ThinkingDelta: ({ text }) => this.#appendThinking(text),
+      BlockEnd: () => this.#closeBlock(),
+      ToolUse: () => {
+        this.#sawToolUse = true;
+        this.#closeBlock();
+      },
+      UsageReported: ({ usage }) => {
+        Object.assign(this.#message.usage, usage);
+      },
+      Finished: (outcome) => {
+        this.#outcome = outcome;
+      },
+      Failed: (outcome) => {
+        this.#outcome = outcome;
+      },
+    });
+  }
+
+  end(exit: Exit.Exit<void, CliProcessError>, aborted: boolean) {
+    if (aborted) {
+      this.#fail("aborted", "The request was aborted");
+      return;
+    }
+
+    const finished = CliEvent.$is("Finished")(this.#outcome) ? this.#outcome : undefined;
+    const failure = this.#findFailure(exit);
+    if (failure !== undefined && !this.#sawToolUse) {
+      this.#fail("error", [failure.message, failure.stderr].filter(Boolean).join(": "));
+      return;
+    }
+
+    this.#reconcileFinalText(finished?.text ?? "");
+    if (failure === undefined) {
+      this.#finish(finished?.reason ?? "stop");
+      return;
+    }
+    this.#closeBlock();
+    this.#appendText(
+      `[This turn failed after tools had already run, so it was not retried: ${failure.message}]`,
+    );
+    this.#finish("stop");
+  }
+
+  #findFailure(exit: Exit.Exit<void, CliProcessError>): CliFailure | undefined {
+    if (CliEvent.$is("Failed")(this.#outcome)) {
+      return { message: this.#outcome.message, stderr: "" };
+    }
+    if (Exit.isFailure(exit)) {
+      return Option.getOrElse(Cause.findErrorOption(exit.cause), () => ({
+        message: `${this.#cliName} was interrupted`,
+        stderr: "",
+      }));
+    }
+    if (this.#outcome === undefined) {
+      return { message: `${this.#cliName} ended without reporting a result`, stderr: "" };
+    }
+    return undefined;
+  }
+
+  #reconcileFinalText(finalText: string) {
+    const open = this.#open;
+    if (open?.type === "text" && finalText.startsWith(open.text)) {
+      this.#appendText(finalText.slice(open.text.length));
+      return;
+    }
+    if (!this.#alreadyStreamed(finalText)) {
+      this.#closeBlock();
+      this.#appendText(finalText);
+    }
+  }
+
+  #alreadyStreamed(finalText: string) {
+    const expected = withoutWhitespace(finalText);
+    let streamed = "";
+    for (const block of this.#message.content.toReversed()) {
+      if (streamed === expected) {
+        return true;
+      }
+      if (block.type === "text") {
+        streamed = withoutWhitespace(block.text) + streamed;
+      }
+    }
+    return streamed === expected;
+  }
+
+  #appendText(delta: string) {
+    if (delta === "") {
+      return;
+    }
+    if (this.#open?.type !== "text") {
+      this.#closeBlock();
+      this.#open = { type: "text", text: "" };
+      this.#message.content.push(this.#open);
+      this.#stream.push({ type: "text_start", ...this.#position() });
+    }
+    this.#open.text += delta;
+    this.#stream.push({ type: "text_delta", delta, ...this.#position() });
+  }
+
+  #appendThinking(delta: string) {
+    if (delta === "") {
+      return;
+    }
+    if (this.#open?.type !== "thinking") {
+      this.#closeBlock();
+      this.#open = { type: "thinking", thinking: "" };
+      this.#message.content.push(this.#open);
+      this.#stream.push({ type: "thinking_start", ...this.#position() });
+    }
+    this.#open.thinking += delta;
+    this.#stream.push({ type: "thinking_delta", delta, ...this.#position() });
+  }
+
+  #closeBlock() {
+    const block = this.#open;
+    this.#open = undefined;
+    if (block?.type === "text") {
+      this.#stream.push({ type: "text_end", content: block.text, ...this.#position() });
+    }
+    if (block?.type === "thinking") {
+      this.#stream.push({ type: "thinking_end", content: block.thinking, ...this.#position() });
+    }
+  }
+
+  #position() {
+    return { contentIndex: this.#message.content.length - 1, partial: this.#message };
+  }
+
+  #finish(reason: "stop" | "length") {
+    this.#closeBlock();
+    this.#message.stopReason = reason;
+    this.#recordContextSize();
+    this.#stream.push({ type: "done", reason, message: this.#message });
+  }
+
+  #fail(reason: "aborted" | "error", errorMessage: string) {
+    this.#closeBlock();
+    this.#message.stopReason = reason;
+    this.#message.errorMessage = errorMessage;
+    this.#recordContextSize();
+    this.#stream.push({ type: "error", reason, error: this.#message });
+  }
+
+  #recordContextSize() {
+    const text = this.#message.content.map(renderBlock).join("");
+    this.#message.usage.totalTokens = this.#promptTokens + estimateTextTokens(text);
+  }
+}
+
+const runCli = Effect.fnUntraced(function* (
+  adapter: CliAdapter,
+  binary: string,
+  request: AuthorizedCliRequest,
+  onEvent: (event: CliEvent) => void,
+) {
+  const { args, stdin } = adapter.invocation(request);
+  const child = yield* ChildProcess.make(binary, args, {
+    cwd: request.cwd,
+    stdin: Stream.make(new TextEncoder().encode(stdin)),
+    forceKillAfter: KILL_GRACE,
+  });
+
+  let stderr = "";
+  const stderrFiber = yield* child.stderr.pipe(
+    Stream.decodeText,
+    Stream.runForEach((chunk) =>
+      Effect.sync(() => {
+        stderr = (stderr + chunk).slice(-MAX_STDERR_CHARS);
+      }),
+    ),
+    Effect.forkScoped,
+  );
+
+  let sawFinished = false;
+  yield* child.stdout.pipe(
+    Stream.decodeText,
+    Stream.splitLines,
+    Stream.interruptWhen(child.exitStatus.pipe(Effect.andThen(Effect.sleep(OUTPUT_DRAIN_GRACE)))),
+    Stream.runForEach((line) =>
+      Effect.sync(() => {
+        for (const event of adapter.parseLine(line)) {
+          if (CliEvent.$is("Finished")(event)) {
+            sawFinished = true;
+          }
+          onEvent(event);
+        }
+      }),
+    ),
+  );
+
+  const status = yield* Effect.timeoutOption(child.exitStatus, EXIT_GRACE);
+  if (Option.isNone(status)) {
+    if (sawFinished) {
+      return;
+    }
+    yield* Effect.timeoutOption(Fiber.await(stderrFiber), OUTPUT_DRAIN_GRACE);
+    return yield* new CliProcessError({
+      message: `${adapter.name} did not exit after closing stdout`,
+      stderr: stderr.trim(),
+    });
+  }
+  const failure = Match.valueTags(status.value, {
+    Exited: ({ code }) => (code === 0 ? undefined : `exited with code ${code}`),
+    Signaled: ({ signal }) => `was killed by ${signal}`,
+  });
+  if (failure !== undefined) {
+    yield* Effect.timeoutOption(Fiber.await(stderrFiber), OUTPUT_DRAIN_GRACE);
+    return yield* new CliProcessError({
+      message: `${adapter.name} ${failure}`,
+      stderr: stderr.trim(),
+    });
+  }
+}, Effect.scoped);
+
+export const createCliProvider = (adapter: CliAdapter, options: CliProviderOptions): Provider => {
+  const { binary, defaultCwd, runFork, onToolUse } = options;
+
+  const createToolReporter = (request: AuthorizedCliRequest) => {
+    const invocationId = randomUUID();
+    const reported = new Set<string>();
+    return ({ callId, name, detail }: Data.TaggedEnum.Value<CliEvent, "ToolUse">) => {
+      if (callId !== undefined && reported.has(callId)) {
+        return;
+      }
+      if (callId !== undefined) {
+        reported.add(callId);
+      }
+      onToolUse({
+        ...request.turn,
+        invocationId,
+        name,
+        detail: detail.slice(0, MAX_DETAIL_CHARS),
+      });
+    };
+  };
+
+  const stream = (
+    model: Model<Api>,
+    context: TranscriptContext,
+    streamOptions?: SimpleStreamOptions,
+  ) => {
+    const signal = streamOptions?.signal;
+    const start = async () => {
+      const request = await buildRequest(model, context, streamOptions, defaultCwd);
+      signal?.throwIfAborted();
+
+      const events = createAssistantMessageEventStream();
+      const writer = new MessageWriter(events, model, request, adapter.name);
+      const reportToolUse = createToolReporter(request);
+      const run = runCli(adapter, binary, request, (event) => {
+        writer.write(event);
+        if (CliEvent.$is("ToolUse")(event)) {
+          reportToolUse(event);
+        }
+      }).pipe(
+        Effect.catchTag("PlatformError", () =>
+          Effect.fail(
+            new CliProcessError({
+              message: `Could not run ${binary} in ${request.cwd}`,
+              stderr: "",
+            }),
+          ),
+        ),
+      );
+      const fiber = runFork(run, signal === undefined ? {} : { signal });
+      fiber.addObserver((exit) => writer.end(exit, signal?.aborted === true));
+      return events;
+    };
+    return lazyStream(model, start, undefined, signal);
+  };
+
+  return createProvider({
+    id: adapter.id,
+    name: adapter.name,
+    models: adapter.models,
+    auth: {
+      apiKey: {
+        name: `${adapter.name} login`,
+        resolve: async ({ ctx }) => {
+          if (!(await ctx.fileExists(binary))) {
+            return undefined;
+          }
+          return { auth: {}, source: binary };
+        },
+      },
+    },
+    api: { stream, streamSimple: stream },
+  });
+};

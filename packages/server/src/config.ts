@@ -13,7 +13,7 @@ const DEFAULT_DREAM_MODEL = "anthropic/claude-opus-5-5";
 
 const ModelId = Schema.String.check(
   Schema.isPattern(/^[^\s/]+\/\S+$/u, {
-    expected: 'a model ID like "google/gemini-4-neon" or "cli/claude"',
+    expected: 'a model ID like "google/gemini-4-neon" or "cli-claude/opus"',
   }),
 );
 

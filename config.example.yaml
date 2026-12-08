@@ -27,7 +27,7 @@ discord:
   # allowedUserIds:
   #   - "123456789012345678"
 
-# Model IDs are "<provider>/<model>", or "cli/<name>" for a local CLI such as "cli/claude".
+# Model IDs are "<provider>/<model>". Local CLIs use "cli-claude", "cli-codex", or "cli-agy", such as "cli-claude/opus".
 models:
   default: "google/gemini-4-neon"
 

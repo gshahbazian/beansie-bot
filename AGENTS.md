@@ -1,0 +1,25 @@
+# AGENTS.md
+
+Guidance for coding agents working in `beansie-bot`.
+
+## Toolchain & Commands
+
+- **Node:** `26.14.0` (`.node-version`)
+- **Package Manager:** `pnpm@12.26.0`
+- **Verification:** Run `pnpm check` before finishing any change (`fmt:check`, `lint`, `typecheck`, `test`).
+- Auto-fix formatting and lint issues with `pnpm fmt` and `pnpm lint:fix`.
+
+## Coding & Architecture Conventions
+
+- **Effect 4.2 idioms:**
+  - Model subsystems as Effect services composed via `Layer` / `Layer.scoped` so startup and shutdown (`SIGINT`/`SIGTERM`) clean up fibers, sockets, DB connections, and subprocesses cleanly.
+  - Use `effect/http`, `effect/http-api`, `effect/sql`, `effect/schema`, and `effect/process` (Effect 4 consolidated exports). Effect 4 `Config` constructors are PascalCase (`Config.String`, `Config.Port`).
+  - Use typed tagged errors (`Schema.TaggedError` / `Data.TaggedError`) and Effect `Match` / `Effect.catchTag`.
+  - All 5 vendored `anti-slop-effect` rules are enforced as errors on Effect sub-packages via `effectPackageGlobs` in `oxlint.config.ts`. Add any new Effect sub-package glob there.
+- **Linting & formatting:**
+  - Strict `oxlint --type-aware --deny-warnings` extending `@cloudflare/oxlint-config` (backed by `tsrs`) and formatted with `oxfmt`.
+  - Keep strict TypeScript (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`) clean without escape hatches.
+- **Style:**
+  - Always use straight quotes (`'` and `"`).
+  - Prefer early returns and clear control flow over nested `if`/`else` chains or dense ternaries.
+  - Keep changes small, well-tested, and focused on the requested scope.

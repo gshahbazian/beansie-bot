@@ -104,11 +104,12 @@ beansie-bot (Private Discord Server - only you + beansie-bot)
 ├── GENERAL
 │   ├── #general          # Main daily assistant stream
 │   ├── #research         # Deep dives, reading, brainstorming
-│   └── #ops              # Machine tasks, automations, health alerts
+│   └── #ops              # Machine tasks, automations
 ├── CODING
 │   ├── #coding           # T3 Code orchestration hub (1 thread per coding task)
 │   └── #proj-<name>      # Per-repo channels with default project path & model
 └── SYSTEM
+    ├── #alerts           # Restarts, dropped connections, missed dream jobs
     ├── #dream-log        # Nightly dream job summaries + memory git diffs
     └── #audit            # Concise feed of shell/browser tool executions
 ```
@@ -190,6 +191,7 @@ All storage paths are configurable via env/config.
 ├── gateway.db               # App SQLite DB (WAL): discord bindings, FTS5 search, t3_threads, dream_runs
 ├── transcripts/
 │   └── 2026-12-06.jsonl     # Append-only daily JSONL mirror across all channels & threads
+├── logs/                    # Daily JSONL server logs, kept for 14 days
 ├── attachments/             # Cached inbound/outbound images, PDFs, audio
 ├── artifacts/               # Screenshots, large command outputs, diffs
 └── memory/                  # Git-versioned short-term & long-term Markdown files
@@ -375,13 +377,14 @@ beansie-bot/
   - Install & verify `@earendil-works/pi-durable` SQLite storage, `fork`, and `@mariozechner/pi-ai` provider switching.
   - Build local HTTP server (`127.0.0.1:4242`), `discord.js` outbound Gateway client, and `gateway.db`.
   - Implement native Discord thread forking (create thread on any message → forks `pi-durable` at that `entryId`), `/fork`, `/new`, `/model`, `/stop`, throttled streaming edits, and crash-recovery verification.
+  - Add log files, `#alerts` connection notices, a real `/health`, and optional OTel export ([005-observability.md](./005-observability.md)).
 - **Phase 2 - Pluggable CLI Backends + Memory & Nightly Dream Job:**
   - Add CLI backend adapters (`claude`, `codex`) alongside `pi-ai` API/OAuth providers.
   - Initialize Git-backed `memory/` folder, prompt loader, `note_short_term`, and `search_history` (FTS5).
-  - Build `dream.ts`, `POST /dream`, `/dream` slash command, `launchd` 03:00 trigger, and `#dream-log` reporting.
+  - Build `dream.ts`, `POST /dream`, `/dream` slash command, `launchd` 03:00 trigger, `#dream-log` reporting, and an `#alerts` notice when a run fails or is overdue.
 - **Phase 3 - T3 Code 1:1 Discord Thread Integration & Per-Channel Scheduled Work:**
   - Build `t3-code.ts` and `t3-watcher.ts` binding spawned T3 Code worktree threads 1:1 to Discord threads with bi-directional replies.
   - Build `scheduler.ts`, `schedule.ts` agent tool, `/schedule` slash commands, and `/schedules` HTTP endpoints so any Discord channel can run recurring or one-shot full agent threads on a timer.
 - **Phase 4 - Direct Bash + OpenCode Browse Integration:**
   - Wire up direct `bash` execution with audit logging and attach **OpenCode Browse** (`anomalyco/browse`) as a `stdio` MCP server (with inline Discord screenshot uploads and 2FA/login handoff notifications).
-  - Add `launchd` plists (HTTP server + 03:00 dream trigger) and `/health` checks.
+  - Add `launchd` plists (HTTP server + 03:00 dream trigger) and the outside uptime ping.

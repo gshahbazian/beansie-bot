@@ -1,129 +1,181 @@
 # `beansie-bot` - `pi-durable` & CLI Provider Design (Part 2 Blueprint)
 
-> Verified directly against the installed `@earendil-works/pi-durable@1.8.0` and `@earendil-works/pi-ai@1.8.0` type definitions and the local `claude`, `codex`, and `agy` CLIs on this Mac mini.
+> Verified directly against `@earendil-works/pi-durable@1.8.0`, `@earendil-works/pi-ai@1.8.0`, `effect@4.2.1`, Part 1 code on `main`, and the local `claude`, `codex`, and `agy` CLIs on this Mac mini.
 
 ---
 
-## 1. Verified `@earendil-works/pi-durable@1.8.0` API Surface
+## 1. Verified `@earendil-works/pi-durable@1.8.0` & Effect 4.2 Integration
 
-### Opening the Harness
+### Direct Dependencies
+
+- Add `@earendil-works/chord` (`^1.8.0`) as a direct dependency of `packages/server/package.json` so `@earendil-works/chord/context` (`BACKGROUND_CONTEXT`, `withAbortSignal`, `withoutAbortSignal`) is explicitly declared rather than imported transitively.
+
+### Harness Lifecycle (`Layer.effect` + Scoped Acquisition)
+
+Effect 4.2 uses `Layer.effect` (which supports `Scope.Scope` directly via `Effect.acquireRelease`):
 
 ```ts
+import path from "node:path";
+import { BACKGROUND_CONTEXT, withoutAbortSignal } from "@earendil-works/chord/context";
 import { Harness, createRegistry } from "@earendil-works/pi-durable";
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import { Effect } from "effect";
 
-const storage = await openNodeSqliteStorage(piDurableDbPath);
-const registry = createRegistry();
-registry.install(createCodingTools()); // registers read, write, edit, bash
+const acquireHarness = Effect.gen(function* () {
+  const storage = yield* Effect.acquireRelease(
+    Effect.tryPromise(() => openNodeSqliteStorage(path.join(dataDir, "pi-durable.db"))),
+    (s) => Effect.promise(() => s.close(withoutAbortSignal(BACKGROUND_CONTEXT))),
+  );
 
-const harness = await Harness.open(
-  storage,
-  {
-    models: () => models, // hot-swappable without reopening the Harness
-    registry,
-    env: (target) =>
-      new NodeExecutionEnv({
-        cwd: resolveConversationCwd(target.conversationId),
-        shellEnv: buildSanitizedShellEnv(), // strips DISCORD_BOT_TOKEN & API keys
-      }),
-    onReport: (report) => logHarnessReport(report),
-  },
-  context,
-);
+  const registry = createRegistry();
+  registry.install(createCodingTools());
+  registry.install(compactionFallbackExtension);
+
+  const harness = yield* Effect.acquireRelease(
+    Effect.tryPromise(() =>
+      Harness.open(
+        storage,
+        {
+          models: () => models,
+          registry,
+          env: (target) => createSanitizedHostEnv(resolveConversationCwd(target)),
+          conversationCreated: (tx, conversation) => trackConversationIdentity(tx, conversation),
+          onReport: (report) => logHarnessReport(report),
+        },
+        BACKGROUND_CONTEXT,
+      ),
+    ),
+    (h) => Effect.promise(() => h.close(withoutAbortSignal(BACKGROUND_CONTEXT))),
+  );
+
+  yield* hydrateConversationIndex(harness);
+  harness.resume();
+  return harness;
+});
 ```
 
-Key verified capabilities:
+Key verified runtime details:
 
-- **`NodeExecutionEnv`** natively accepts `{ cwd, shellPath, shellEnv }`, giving us per-channel working directories and stripped-secret child shell environments out of the box.
-- **`HarnessOptions.models`** accepts `Models | (() => Models)` so providers and credentials can be updated live without restarting the harness.
-- **`Harness.createConversation({ ownership, agent }, context)`** creates durable root conversations for Discord channels, fresh threads, or scheduled jobs.
-- **`Conversation.configure({ model: { provider, id }, thinkingLevel }, context)`** switches provider/model/thinking level mid-conversation in a single durable commit (backs `/model`).
-- **`Conversation.submit(submission, context)`** durably admits user input and starts or queues a run.
-- **`Conversation.fork(at: EntryId, options, context)`** creates a brand-new durable `Conversation` branched at that exact `EntryId`, automatically assigning a fresh `ProviderDoc` identity while preserving ancestry history up to `at`.
-- **`Conversation.abort(context)`** withdraws queued inputs and cancels running generation and tool tasks cleanly (backs `/stop`).
-- **`Conversation.watch(context, window)` / `Harness.observeConversation(...)`** streams serialized `ConversationView` updates (`entries` + `docs`, including `LiveDoc` streaming partials and active tool slots) to drive both Discord's throttled message streamer and HTTP SSE `/sessions/:id/events`.
+- **Hydrate before `resume()`:** Opening `Harness` leaves recovered work paused until scheduling starts. `PiDurableService` hydrates its `providerSessionId -> conversationId` index from `ProviderDoc` **before** calling `harness.resume()`, so recovered CLI and tool runs resolve their conversation immediately.
+- **Chord context bridging:** Bridge Effect fiber interruption into every `Harness` / `Conversation` call using `withAbortSignal(signal, BACKGROUND_CONTEXT)`, and pass `withoutAbortSignal(BACKGROUND_CONTEXT)` to both `harness.close(...)` and `storage.close(...)` during shutdown.
+- **Conversation ownership:** All gateway-created conversations (channels, fresh threads, forks, scheduled runs) use `ownership: { kind: "ownerless" }`.
+- **Core operations:**
+  - `harness.createConversation({ ownership: { kind: "ownerless" }, agent }, ctx)` creates durable root conversations.
+  - `conversation.configure({ model: { provider, modelId }, thinkingLevel, cwd }, ctx)` updates the conversation's `ModelRef` (`{ provider, modelId }`), thinking level, or `cwd` in a durable commit (backs `/model`).
+  - `conversation.submit(submission, ctx)` durably admits user input and returns a `Submission`; use `submission.wait(ctx)` to await terminal settlement.
+  - `conversation.fork(at: EntryId, { ownership: { kind: "ownerless" }, agent }, ctx)` creates a new durable `Conversation` branched at `at` with a fresh `ProviderDoc.sessionId` while inheriting `AgentDoc.cwd`.
+  - `conversation.abort(ctx)` cancels active generation and tool tasks cleanly (backs `/stop`).
+  - `conversation.watch(ctx, window)` / `harness.observeConversation(...)` streams folded `ConversationView` updates (`entries` + `docs`, including `LiveDoc` streaming partials and native tool slots).
 
----
+### Secret-Safe Host Environment & `cwd` Resolution
 
-## 2. Unified Provider Layer: APIs, OAuth & Local Agent CLIs
-
-`@earendil-works/pi-ai@1.8.0` exposes `createModels()` (`MutableModels`) and `createProvider()` (`Provider`), where `Api = KnownApi | (string & {})` and any custom provider only needs to implement `ProviderStreams`:
-
-```ts
-interface ProviderStreams {
-  stream(
-    model: Model<Api>,
-    context: TranscriptContext,
-    options?: StreamOptions,
-  ): AssistantMessageEventStream;
-  streamSimple(
-    model: Model<Api>,
-    context: TranscriptContext,
-    options?: SimpleStreamOptions,
-  ): AssistantMessageEventStream;
-}
-```
-
-This lets **all** LLM backends live inside the exact same `MutableModels` registry used by `pi-durable`:
-
-1. **Built-in `@earendil-works/pi-ai` Providers (Direct API & OAuth):**
-   - `anthropic`, `openai`, `openai-codex` (OAuth), `google`, `google-vertex`, `openrouter`, `github-copilot`, and custom OpenAI-compatible endpoints.
-   - Native tool-calling loop owned completely by `pi-durable` (`CodingTools` + custom Effect tools + `@opencode/browse` MCP).
-2. **Custom Local CLI Providers (`cli-claude`, `cli-codex`, `cli-agy`):**
-   - Registered via `models.setProvider(createProvider({ id, name, auth, models, api }))` with ambient/keyless `auth` (verifying binary presence on disk).
-   - Because they plug directly into `pi-ai`'s `Provider` contract inside `pi-durable`, **every `pi-durable` feature works uniformly across APIs and CLIs**:
-     - Durable SQLite transcripts in `pi-durable.db`
-     - Native Discord message-level thread forking (`conversation.fork(entryId)`)
-     - Live mid-thread switching via `/model` (e.g., `cli-claude/opus` -> `cli-codex/gpt-6.2-sol` -> `cli-agy/gemini-4-neon` -> `anthropic/claude-sonnet-4-5`)
-     - Clean cancellation on `/stop` (via `options.signal` killing the spawned CLI process)
+- **Environment isolation (`inheritEnv: false`):** `NodeExecutionEnv.shellEnv` overlays `process.env` by default (`getShellEnv(..., inheritEnv = true)`), so omitting a key from `shellEnv` still leaks `DISCORD_BOT_TOKEN` and provider API keys to child processes.
+  - Wrap `NodeExecutionEnv` (or intercept via `createBashTool({ prepare })`) so every `exec` call sets `inheritEnv: false` and supplies an explicit sanitized `env` copy of `process.env` with `DISCORD_BOT_TOKEN` and LLM API keys removed.
+  - Apply the exact same sanitized replacement `env` object to all CLI provider subprocess spawns (`claude`, `codex`, `agy`).
+- **Per-conversation `cwd` across forks, rebindings & restarts:**
+  - Persist `cwd` durably on each conversation's `AgentDoc` (`agent.cwd`, set on `createConversation` from the channel's configured project path or `$HOME`, and inherited/overridable on `fork`). This retains an independent `cwd` per durable `ConversationId` even if a Discord channel is later rebound in `channel_sessions`.
+  - Use `HarnessOptions.conversationCreated` (which runs after `ProviderDoc` is initialized and before `options.agent` is applied) **only** to record `providerSessionId -> conversationId` (plus startup hydration before `harness.resume()`). Read the effective `cwd` from the conversation's committed `AgentDoc` (`conversation.agent(ctx)` / `target.cwd`, falling back to `$HOME`) rather than caching `cwd` during `conversationCreated`.
+  - Both `HarnessOptions.env(target)` (using `target.cwd` / committed `AgentDoc.cwd`) and CLI providers (resolving `conversationId` from `options.sessionId`, then reading committed `AgentDoc.cwd`) resolve the exact same persisted `cwd`.
+- **Audit logging in Part 2:** Log bash/tool execution summaries cleanly via structured `Effect.logInfo` in Part 2; persistent `tool_audit` SQLite storage lands with its migration when Phase 4 wires full Bash/Browse auditing.
 
 ---
 
-## 3. Local Agent CLI Adapter Specifications
+## 2. Unified Provider Layer (`BackendRouter` & `MutableModels`)
 
-Verified binaries and flags on this Mac mini:
+### Built-in + Custom Providers & Credential Trust Boundary
 
-| Provider ID  | Binary                          | Headless Streaming Invocation                                                                                                                                | Structured Output (Dream / JSON) | Notes                                                                                                                                          |
-| ------------ | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cli-claude` | `/Users/gabe/.local/bin/claude` | `claude -p --output-format stream-json --verbose --include-partial-messages --no-session-persistence --model <model> --effort <level> --system-prompt <sys>` | `--json-schema <schema>`         | Supports `--tools ""` (pure LLM mode) or full tool mode with `--dangerously-skip-permissions` + `--mcp-config <file>` + `--strict-mcp-config`. |
-| `cli-codex`  | `/Users/gabe/.local/bin/codex`  | `codex exec --json --ephemeral --skip-git-repo-check --model <model> -c model_reasoning_effort=<level> -C <cwd>`                                             | `--output-schema <file>`         | Supports `-i <image>`, `--dangerously-bypass-approvals-and-sandbox` (or `-s <sandbox>`), and MCP servers via `-c mcp_servers...`.              |
-| `cli-agy`    | `/Users/gabe/.local/bin/agy`    | `agy -p --output-format stream-json --disable-slash-commands --model <model> --effort <level> --mode auto --dangerously-skip-permissions`                    | `--json-schema <schema>`         | Supports `--add-dir <dir>` and inline `--settings <json>` (for MCP / per-turn config).                                                         |
+- Initialize `MutableModels` using **`builtinModels({ credentials })`** from `@earendil-works/pi-ai/providers/all` (since `createModels()` starts empty).
+- Provide a file-backed `CredentialStore` at `<dataDir>/credentials.json` (mode `0600`) so OAuth tokens (such as `openai-codex` or Claude OAuth) survive server restarts.
+  - **Trust boundary:** `beansie-bot` intentionally runs full-access local bash and CLI tools under the same macOS user account (`gabe`) on this personal Mac mini. Mode `0600` and `inheritEnv: false` prevent accidental child-environment secret leakage and cross-user reads; OS-account isolation between the gateway and local shell tools is explicitly out of scope for this single-user host.
+- Register local CLI providers (`cli-claude`, `cli-codex`, `cli-agy`) via `models.setProvider(createProvider({ id, name, auth, models, api }))`:
+  - Each CLI provider registers a `default` model entry (`cli-claude/default`, `cli-codex/default`, `cli-agy/default`) plus named aliases/models; when `model.id === "default"`, the adapter omits `--model` so the CLI uses its own configured default.
+  - Each CLI provider implements `auth: { apiKey: { resolve } }`, checking executable availability on disk and returning `{ auth: {} }` when present (or `undefined` when missing).
+  - Runtime CLI authentication/login errors (e.g., expired CLI login) are reported distinctly as stream errors rather than conflated with a missing binary.
 
-### How `TranscriptContext` Maps to a CLI Turn
+### `BackendRouter` Model Resolution
 
-1. **History Serialization (Fork-Safe):**
-   - `pi-durable` passes the exact fork-aware `TranscriptContext` (`systemPrompt` + `messages` up to the active branch tip) into `Provider.stream(model, context, options)`.
-   - The CLI adapter renders prior user/assistant turns into a compact structured transcript prompt (with the latest user message clearly delineated) and passes the system prompt via `--system-prompt` (for `claude`) or a top system block (for `codex`/`agy`).
-   - Because each CLI invocation uses ephemeral / non-persisted mode (`--no-session-persistence` / `--ephemeral`), `pi-durable` remains the single source of truth - forking off any historical Discord message always feeds the exact branch history into the CLI.
-2. **NDJSON Streaming -> `AssistantMessageEventStream`:**
-   - Each CLI adapter parses stdout line-by-line (NDJSON) and emits `start`, `thinking_delta`, `text_delta`, `text_end`, and `done` (or `error`) events into an `AssistantMessageEventStream` (via `lazyStream` from `@earendil-works/pi-ai`).
-   - Passing `options.signal` (`AbortSignal`) terminates the child process (`SIGTERM` -> `SIGKILL` grace window) immediately on `/stop`.
-3. **Tools When Backed by a CLI:**
-   - **Pure LLM / Dream Mode:** Disable built-in CLI tools (e.g., `claude --tools ""` / `codex -s read-only`) and optionally attach `--json-schema` / `--output-schema` for structured dream consolidation or summarization.
-   - **Full Agent Mode (Interactive Discord & Scheduled Jobs):**
-     - The CLI uses its native local shell/file capabilities inside the channel's `cwd` (with `beansie-bot` secrets stripped from `env`).
-     - `beansie-bot` exposes its own domain tools (`note_short_term`, `search_history`, `schedule_job`, `t3_thread_*`) via a local MCP endpoint on `http://127.0.0.1:4242/mcp` (alongside `@opencode/browse`), wired into the CLI via `--mcp-config` / `-c mcp_servers` / `--settings`.
-     - Intermediate CLI tool calls are surfaced as status updates in Discord while the final assistant response commits durably to `pi-durable`.
+`BackendRouter` resolves the active `ModelRef` (`{ provider: string, modelId: string }`) with strict precedence:
+
+1. `session.modelOverride`
+2. `job.modelOverride`
+3. `config.models.channels[channelKey]`
+4. `config.models.default`
+
+Resolution rules:
+
+- Split model strings at the **first** `/` (`provider = raw.slice(0, idx)`, `modelId = raw.slice(idx + 1)`) so namespaced model IDs (e.g., `openrouter/anthropic/claude-sonnet-4.6`) stay intact.
+- Canonical CLI IDs use `cli-claude/<model>`, `cli-codex/<model>`, and `cli-agy/<model>`. Shorthand aliases `cli/claude`, `cli/codex`, and `cli/agy` resolve to `cli-claude/default`, `cli-codex/default`, and `cli-agy/default`.
+- Validate the resolved `{ provider, modelId }` against `models.getModel(provider, modelId)` and fail with a typed `ModelResolutionError` if unknown.
+- Align `packages/server/src/config.ts` and `config.example.yaml` default model IDs with the installed `@earendil-works/pi-ai` catalog (e.g., `anthropic/claude-sonnet-4-6` and `anthropic/claude-opus-4-5` or `anthropic/claude-opus-5-5`).
 
 ---
 
-## 4. Recommended Module Breakdown for Part 2 (`packages/server/src/runtime/`)
+## 3. Local Agent CLI Provider Specifications (`cli-claude`, `cli-codex`, `cli-agy`)
+
+### Verified Binaries, Flags & Effort Mapping
+
+| Provider ID  | Binary                          | Interactive Streaming Invocation                                                                                                                                                                | Supported Effort Levels                          | Structured Output        |
+| ------------ | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------ |
+| `cli-claude` | `/Users/gabe/.local/bin/claude` | `claude -p --output-format stream-json --verbose --include-partial-messages --no-session-persistence [--model <model>] [--effort <level>] --system-prompt <sys> --dangerously-skip-permissions` | `low`, `medium`, `high`, `xhigh`, `max`          | `--json-schema <schema>` |
+| `cli-codex`  | `/Users/gabe/.local/bin/codex`  | `codex exec --json --ephemeral --skip-git-repo-check [--model <model>] [-c model_reasoning_effort=<level>] -C <cwd> --dangerously-bypass-approvals-and-sandbox`                                 | `low`, `medium`, `high`, `xhigh`, `max`, `ultra` | `--output-schema <file>` |
+| `cli-agy`    | `/Users/gabe/.local/bin/agy`    | `agy -p --output-format stream-json --disable-slash-commands [--model <model>] [--effort <level>] --mode auto --dangerously-skip-permissions`                                                   | `low`, `medium`, `high`, `xhigh`, `max`          | `--json-schema <schema>` |
+
+Notes on CLI behavior:
+
+- `agy` exposes no no-persistence switch; each turn launches a fresh non-resumed invocation (omitting `-r`/`--continue`) and tolerates `agy`'s own local session files on disk.
+- Map `SimpleStreamOptions.reasoning` (`minimal` -> `low`, `low` -> `low`, `medium` -> `medium`, `high` -> `high`, `xhigh` -> `xhigh`, `max` -> `max`) to each CLI's supported effort flags; omit `--effort` / `-c model_reasoning_effort` when unset, and omit `--model` when `model.id === "default"`.
+
+### Shared Stream Contract (`stream` & `streamSimple`)
+
+- `Harness` dispatches generation through `Models.streamSimple`, and provider-facing `TranscriptContext` contains only `{ messages }` (no `context.systemPrompt` property).
+- Each CLI provider shares a single stream implementation across both `stream` and `streamSimple`:
+  1. **System prompt replay:** Compute the effective system prompt using `getCurrentSystemPrompt(context.messages)` from `@earendil-works/pi-ai` (pass via `--system-prompt` for `claude`, or prepend as a system block for `codex`/`agy`).
+  2. **Transcript replay:** Walk non-system `context.messages` in chronological order so forked branches replay exact ancestry:
+     - `user` messages -> user turn block (compaction summaries already arrive as framed `user` text messages from `pi-durable`, so preserve their existing framing verbatim in order).
+     - `assistant` messages -> assistant text plus compact summaries of any prior native `toolCall` blocks.
+     - `toolResult` messages -> compact tool-result block tied to its tool name and call ID.
+  3. **Image attachments:** Write `ImageContent` blocks to per-turn temporary files (cleaned up on stream termination): pass via `-i <file>` for `codex`; include temp file paths in the prompt for `claude`/`agy` in interactive mode; in tool-free mode where the CLI cannot read local files, emit a clear error if an image attachment is required.
+  4. **Terminal event & process-tree guarantees:**
+     - Wrap execution in `lazyStream` and guarantee **exactly one** terminal `done` or `error` event on every path (spawn error, non-zero exit, premature EOF without a final result event, malformed terminal payload, or abort) so `stream.result()` never hangs.
+     - Spawn every CLI child in its own POSIX process group (`detached: true`). On `options.signal` abort, signal the entire process group (`process.kill(-pid, "SIGTERM")`) and keep the `SIGKILL` escalation timer armed even after the CLI leader exits, polling `process.kill(-pid, 0)` until `ESRCH` (or sending `SIGKILL` to `-pid` once the grace window elapses) before settling cancellation.
+
+### Compaction & Side-Effect-Free Model-Only Routing
+
+Because built-in compaction selects the conversation's model directly and local CLIs can run tools or user-configured hooks:
+
+- **Compaction fallback hook (`CompactionHooks.beforeCompact`):** Install an extension implementing `beforeCompact` that intercepts compaction **before** `pi-durable` dispatches to the conversation's provider whenever the conversation uses a CLI provider (`cli-*`):
+  - If a side-effect-free native API model is configured (e.g., `config.models.dream` or a dedicated native fallback model verified in `builtinModels`), serialize the source transcript (`compaction.messages`) into a **fresh, standalone summarization prompt** (clean system prompt + single user message, `tools: []`, with no historical system messages carrying prior tool declarations) and call `models.completeSimple(...)` forwarding `context.abortSignal`.
+  - Accept and return `{ kind: "summary", summary }` only when `result.stopReason === "stop"`, the response contains zero tool calls, and the trimmed summary text is non-empty; otherwise return `{ kind: "decline" }` rather than risking side effects from CLI tools or hooks.
+- **Single-use `AbortSignal` authorization in CLI adapters:** Do not infer interactive vs. model-only mode from `context.messages` or conversation-wide IDs. Instead, register a `GenerationHooks.beforeRequest` hook that records the request's `context.abortSignal` in a single-use `WeakSet<AbortSignal>`. Each CLI adapter consumes that authorization atomically via `authorizedSignals.delete(options.signal)` at stream start; any invocation without a valid, unconsumed generation `AbortSignal` fails fast with `CliModelOnlyUnsupportedError`.
+
+### Turn-Scoped Status & Future Local MCP Bridge
+
+- Because CLI-owned tool calls do not create native `pi-durable` `ToolSlot` entries and `Conversation.watch()` folds conversation-wide state:
+  - Each `stream` / `streamSimple` invocation generates a unique `invocationId`, resolves the active `LiveDoc.run.inputs` (`SubmissionId[]`) for its `conversationId`, and publishes status events tagged with `{ conversationId, invocationId, submissionIds }` onto a `PubSub`. Consumers match events against their own `submissionId` (so queued submissions never receive status from an earlier run) while `Submission.wait()` reports terminal settlement.
+- In Phase 3/4 (when `beansie-bot` domain tools `note_short_term`, `search_history`, `schedule_job`, `t3_*` and `@opencode/browse` are wired), CLI providers can attach to a local `127.0.0.1:4242/mcp` bridge using a short-lived per-invocation bearer token bound to the active turn's `conversationId`, `invocationId`, and `AbortSignal`. Enable MCP injection for `agy` only after verifying its exact `--settings` MCP configuration key.
+
+---
+
+## 4. Module Layout for Part 2 (`packages/server/src/runtime/`)
 
 ```text
 packages/server/src/runtime/
-├── models.ts              # Builds MutableModels: built-in pi-ai providers + registered CLI providers
+├── models.ts              # builtinModels({ credentials }) + CLI provider registration + BackendRouter
+├── credentials.ts         # File-backed CredentialStore (<dataDir>/credentials.json, 0600)
 ├── cli-providers/
-│   ├── shared.ts          # TranscriptContext -> prompt renderer, AbortSignal process runner, NDJSON -> AssistantMessageEventStream
-│   ├── claude.ts          # cli-claude Provider (claude -p --output-format stream-json)
-│   ├── codex.ts           # cli-codex Provider (codex exec --json)
-│   └── agy.ts             # cli-agy Provider (agy -p --output-format stream-json)
-├── host-env.ts            # NodeExecutionEnv factory (per-channel cwd, sanitized shellEnv, audit hook)
-└── pi-durable.ts          # PiDurableService (Effect Layer.scoped over Harness.open + openNodeSqliteStorage)
+│   ├── shared.ts          # TranscriptContext replay (getCurrentSystemPrompt), temp image cleanup, detached process-group runner, guaranteed terminal NDJSON -> AssistantMessageEventStream
+│   ├── claude.ts          # cli-claude Provider
+│   ├── codex.ts           # cli-codex Provider
+│   └── agy.ts             # cli-agy Provider
+├── host-env.ts            # Sanitized env builder + inheritEnv: false NodeExecutionEnv wrapper + AgentDoc.cwd resolver
+└── pi-durable.ts          # PiDurableService (Layer.effect + acquireRelease, hydrate before resume(), CompactionHooks fallback, Chord Context bridge, turn-scoped status PubSub)
 ```
 
 ### Golden Tests for Part 2 (per `beansie-tests`)
 
-1. **`PiDurableService` lifecycle & fork recovery:** Create a conversation backed by SQLite + `@earendil-works/pi-ai`'s `faux` provider, submit 2 turns, fork at Entry 1, verify the fork sees only Entry 1's ancestry while the parent continues independently, then reopen storage from disk to prove crash recovery.
-2. **CLI provider adapter framing & cancellation:** Unit test `cli-providers/shared.ts` NDJSON parsing -> `AssistantMessageEventStream` deltas, `TranscriptContext` rendering across forked turns, and `AbortSignal` process termination using a tiny local mock script.
+1. **`PiDurableService` durability, fork, `cwd` & reopen recovery:** Create an ownerless conversation backed by SQLite + `@earendil-works/pi-ai`'s `faux` provider with a persisted `AgentDoc.cwd`, submit 2 turns, fork at Entry 1, confirm the fork inherits Entry 1 and `cwd` while the parent advances independently, close and reopen storage from disk, and verify resumed state and hydrated index.
+2. **`BackendRouter` & sanitized host environment:** Verify precedence, first-slash splitting for namespaced IDs (`openrouter/anthropic/claude-sonnet-4.6`), `cli/*` -> `cli-*/default` alias resolution, catalog validation errors, and prove a sentinel secret in `process.env` does **not** leak through `createSanitizedHostEnv` (`inheritEnv: false`).
+3. **CLI provider runner framing, wire fixtures, EOF & stubborn-descendant abort:**
+   - Using a tiny local mock script, prove `TranscriptContext` replay (`getCurrentSystemPrompt` + prior turns), NDJSON `text_delta` -> `done`, premature EOF -> terminal `error` (never hanging `result()`), and `AbortSignal` terminating a spawned `SIGTERM`-ignoring descendant in the process group even after the leader exits.
+   - Include one compact captured NDJSON fixture per CLI (`claude`, `codex`, `agy`) verifying each adapter's exact wire-event mapping to text deltas, status notices, and terminal success/failure.

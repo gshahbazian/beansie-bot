@@ -1,0 +1,41 @@
+# beansie-bot configuration
+#
+# Copy to `~/.config/beansie-bot/config.yaml` and edit. Every key is optional and the values below
+# are the defaults unless noted. Unknown keys are rejected at startup.
+#
+# Environment variables override this file:
+#   HOST, PORT, DATA_DIR, DISCORD_BOT_TOKEN, DISCORD_GUILD_ID, ALLOWED_USER_IDS (comma-separated)
+#
+# CONFIG_PATH loads a different file. Relative paths resolve from the repository root.
+
+# Address the local HTTP API binds to.
+host: "127.0.0.1"
+port: 4242
+
+# Holds gateway.db, transcripts/, and other durable state.
+dataDir: "~/.local/share/beansie-bot"
+
+discord:
+  # Prefer the DISCORD_BOT_TOKEN environment variable over storing the token here.
+  # botToken: "your-bot-token"
+
+  # Always quote Discord IDs. Unquoted, YAML reads them as numbers and they are rejected.
+  # guildId: "123456789012345678"
+
+  # Only these users can talk to the bot. Empty means nobody.
+  allowedUserIds: []
+  # allowedUserIds:
+  #   - "123456789012345678"
+
+# Model IDs are "<provider>/<model>", or "cli/<name>" for a local CLI such as "cli/claude".
+models:
+  default: "google/gemini-4-neon"
+
+  # Used by the nightly memory consolidation job.
+  dream: "anthropic/claude-opus-5-5"
+
+  # Overrides by Discord channel name. Defaults to none.
+  channels:
+    research: "openai/gpt-6.2-sol"
+    ops: "openai/gpt-6.2-sol"
+    coding: "anthropic/claude-opus-5-5"

@@ -1,0 +1,308 @@
+import { SqliteClient } from "@effect/sql-sqlite-node";
+import { Context, DateTime, Effect, FileSystem, Layer, Path, Schema, String as Str } from "effect";
+import { SqlClient, SqlSchema } from "effect/sql";
+import type { Option } from "effect";
+import type { SqlError } from "effect/sql";
+
+import { AppConfig } from "../config.ts";
+import { DiscordId } from "../discord-id.ts";
+import { runGatewayMigrations } from "./gateway-migrations.ts";
+import { MessageRecord } from "./message-record.ts";
+
+const DEFAULT_SEARCH_LIMIT = 20;
+const SQLITE_ERROR_CODE = 1;
+
+export const ChannelSession = Schema.Struct({
+  discordChannelId: DiscordId,
+  sessionId: Schema.NonEmptyString,
+  parentChannelId: Schema.NullOr(DiscordId),
+  parentSessionId: Schema.NullOr(Schema.String),
+  forkEntryId: Schema.NullOr(Schema.String),
+  kind: Schema.Literals(["channel", "fork", "fresh", "scheduled", "t3_code"]),
+  modelOverride: Schema.NullOr(Schema.String),
+  defaultProjectPath: Schema.NullOr(Schema.String),
+  createdAt: Schema.DateTimeUtcFromString,
+});
+
+export type ChannelSession = typeof ChannelSession.Type;
+
+export interface SearchHistoryOptions {
+  readonly discordChannelId?: string | undefined;
+  readonly limit?: number | undefined;
+}
+
+export class DbError extends Schema.TaggedError<DbError>()("DbError", {
+  operation: Schema.String,
+  message: Schema.String,
+  cause: Schema.Defect(),
+}) {}
+
+const toDbError = (operation: string) =>
+  Effect.mapError(
+    (cause: Error) =>
+      new DbError({ operation, message: `${operation} failed: ${cause.message}`, cause }),
+  );
+
+const Limit = Schema.Int.check(Schema.isGreaterThan(0));
+
+const toLiteralFtsQuery = (query: string) =>
+  query
+    .split(/\s+/u)
+    .filter((word) => word !== "")
+    .map((word) => `"${word.replaceAll('"', '""')}"`)
+    .join(" ");
+
+const isFtsSyntaxError = (error: SqlError.SqlError) => {
+  const cause = error.reason.cause;
+  return (
+    typeof cause === "object" &&
+    cause !== null &&
+    "errcode" in cause &&
+    cause.errcode === SQLITE_ERROR_CODE
+  );
+};
+
+const makeGatewayDb = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  const findChannelSession = SqlSchema.findOneOption({
+    Request: DiscordId,
+    Result: ChannelSession,
+    execute: (id) => sql`SELECT * FROM channel_sessions WHERE discord_channel_id = ${id}`,
+  });
+
+  const writeChannelSession = SqlSchema.findOne({
+    Request: ChannelSession,
+    Result: ChannelSession,
+    execute: (session) => sql`
+      INSERT INTO channel_sessions ${sql.insert(session)}
+      ON CONFLICT (discord_channel_id) DO UPDATE SET
+        session_id = excluded.session_id,
+        parent_channel_id = excluded.parent_channel_id,
+        parent_session_id = excluded.parent_session_id,
+        fork_entry_id = excluded.fork_entry_id,
+        kind = excluded.kind,
+        model_override = excluded.model_override,
+        default_project_path = excluded.default_project_path
+      RETURNING *
+    `,
+  });
+
+  const updateModelOverride = SqlSchema.findOneOption({
+    Request: Schema.Struct({
+      discordChannelId: DiscordId,
+      modelOverride: Schema.NullOr(Schema.String),
+    }),
+    Result: ChannelSession,
+    execute: ({ discordChannelId, modelOverride }) => sql`
+      UPDATE channel_sessions SET model_override = ${modelOverride}
+      WHERE discord_channel_id = ${discordChannelId}
+      RETURNING *
+    `,
+  });
+
+  const findChannelSessions = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: ChannelSession,
+    execute: () => sql`SELECT * FROM channel_sessions ORDER BY created_at, discord_channel_id`,
+  });
+
+  const writeMessage = SqlSchema.void({
+    Request: MessageRecord,
+    execute: (message) => sql`
+      INSERT INTO message_map ${sql.insert(message)}
+      ON CONFLICT (discord_message_id) DO UPDATE SET
+        discord_channel_id = excluded.discord_channel_id,
+        session_id = excluded.session_id,
+        entry_id = excluded.entry_id,
+        role = excluded.role,
+        content_text = excluded.content_text,
+        created_at = excluded.created_at
+    `,
+  });
+
+  const findMessage = SqlSchema.findOneOption({
+    Request: DiscordId,
+    Result: MessageRecord,
+    execute: (id) => sql`SELECT * FROM message_map WHERE discord_message_id = ${id}`,
+  });
+
+  const findRecentMessages = SqlSchema.findAll({
+    Request: Schema.Struct({ discordChannelId: DiscordId, limit: Limit }),
+    Result: MessageRecord,
+    execute: ({ discordChannelId, limit }) => sql`
+      SELECT * FROM (
+        SELECT * FROM message_map
+        WHERE discord_channel_id = ${discordChannelId}
+        ORDER BY created_at DESC, CAST(discord_message_id AS INTEGER) DESC
+        LIMIT ${limit}
+      )
+      ORDER BY created_at, CAST(discord_message_id AS INTEGER)
+    `,
+  });
+
+  const matchMessages = SqlSchema.findAll({
+    Request: Schema.Struct({
+      query: Schema.String,
+      discordChannelId: Schema.NullOr(DiscordId),
+      limit: Limit,
+    }),
+    Result: MessageRecord,
+    execute: ({ query, discordChannelId, limit }) => sql`
+      SELECT message_map.* FROM message_fts
+      JOIN message_map ON message_map.discord_message_id = CAST(message_fts.rowid AS TEXT)
+      WHERE message_fts MATCH ${query}
+        AND (${discordChannelId} IS NULL OR message_map.discord_channel_id = ${discordChannelId})
+      ORDER BY message_fts.rank, message_map.created_at DESC
+      LIMIT ${limit}
+    `,
+  });
+
+  const getChannelSession = Effect.fn("GatewayDb.getChannelSession")(
+    (discordChannelId: string) => findChannelSession(discordChannelId),
+    toDbError("getChannelSession"),
+  );
+
+  const upsertChannelSession = Effect.fn("GatewayDb.upsertChannelSession")(function* (
+    session: Omit<ChannelSession, "createdAt">,
+  ) {
+    const createdAt = yield* DateTime.now;
+    return yield* writeChannelSession({ ...session, createdAt });
+  }, toDbError("upsertChannelSession"));
+
+  const setModelOverride = Effect.fn("GatewayDb.setModelOverride")(
+    (discordChannelId: string, modelOverride: string | null) =>
+      updateModelOverride({ discordChannelId, modelOverride }),
+    toDbError("setModelOverride"),
+  );
+
+  const listChannelSessions = Effect.fn("GatewayDb.listChannelSessions")(
+    () => findChannelSessions(),
+    toDbError("listChannelSessions"),
+  );
+
+  const recordMessage = Effect.fn("GatewayDb.recordMessage")(
+    (message: MessageRecord) => writeMessage(message),
+    toDbError("recordMessage"),
+  );
+
+  const getMessageByDiscordId = Effect.fn("GatewayDb.getMessageByDiscordId")(
+    (discordMessageId: string) => findMessage(discordMessageId),
+    toDbError("getMessageByDiscordId"),
+  );
+
+  const getRecentMessages = Effect.fn("GatewayDb.getRecentMessages")(
+    (discordChannelId: string, limit: number) => findRecentMessages({ discordChannelId, limit }),
+    toDbError("getRecentMessages"),
+  );
+
+  const searchHistory = Effect.fn("GatewayDb.searchHistory")(
+    (query: string, options: SearchHistoryOptions = {}) => {
+      if (query.trim() === "") {
+        return Effect.succeed([]);
+      }
+
+      const request = {
+        discordChannelId: options.discordChannelId ?? null,
+        limit: options.limit ?? DEFAULT_SEARCH_LIMIT,
+      };
+
+      return matchMessages({ ...request, query }).pipe(
+        Effect.catchTag("SqlError", (error) => {
+          if (!isFtsSyntaxError(error)) {
+            return Effect.fail(error);
+          }
+          return matchMessages({ ...request, query: toLiteralFtsQuery(query) });
+        }),
+      );
+    },
+    toDbError("searchHistory"),
+  );
+
+  return {
+    getChannelSession,
+    upsertChannelSession,
+    setModelOverride,
+    listChannelSessions,
+    recordMessage,
+    getMessageByDiscordId,
+    getRecentMessages,
+    searchHistory,
+  };
+});
+
+const configureDatabase = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`PRAGMA journal_mode = WAL`;
+  yield* sql`PRAGMA synchronous = FULL`;
+  yield* sql`PRAGMA fullfsync = ON`;
+  yield* sql`PRAGMA foreign_keys = ON`;
+  yield* runGatewayMigrations;
+});
+
+export const gatewaySqlLayer = (filename: string) =>
+  Layer.effectDiscard(configureDatabase).pipe(
+    Layer.provideMerge(
+      SqliteClient.layer({
+        filename,
+        transformQueryNames: Str.camelToSnake,
+        transformResultNames: Str.snakeToCamel,
+      }),
+    ),
+    Layer.catch((error) =>
+      Layer.effectContext(
+        Effect.fail(
+          new DbError({
+            operation: "init",
+            message: `Could not initialize ${filename}: ${error.message}`,
+            cause: error,
+          }),
+        ),
+      ),
+    ),
+  );
+
+export class GatewayDb extends Context.Service<
+  GatewayDb,
+  {
+    readonly getChannelSession: (
+      discordChannelId: string,
+    ) => Effect.Effect<Option.Option<ChannelSession>, DbError>;
+    readonly upsertChannelSession: (
+      session: Omit<ChannelSession, "createdAt">,
+    ) => Effect.Effect<ChannelSession, DbError>;
+    readonly setModelOverride: (
+      discordChannelId: string,
+      modelOverride: string | null,
+    ) => Effect.Effect<Option.Option<ChannelSession>, DbError>;
+    readonly listChannelSessions: () => Effect.Effect<ReadonlyArray<ChannelSession>, DbError>;
+    readonly recordMessage: (message: MessageRecord) => Effect.Effect<void, DbError>;
+    readonly getMessageByDiscordId: (
+      discordMessageId: string,
+    ) => Effect.Effect<Option.Option<MessageRecord>, DbError>;
+    readonly getRecentMessages: (
+      discordChannelId: string,
+      limit: number,
+    ) => Effect.Effect<ReadonlyArray<MessageRecord>, DbError>;
+    readonly searchHistory: (
+      query: string,
+      options?: SearchHistoryOptions,
+    ) => Effect.Effect<ReadonlyArray<MessageRecord>, DbError>;
+  }
+>()("@beansie/server/storage/GatewayDb") {
+  static readonly layerSql = Layer.effect(GatewayDb, makeGatewayDb);
+
+  static readonly layerFile = (filename: string) =>
+    GatewayDb.layerSql.pipe(Layer.provide(gatewaySqlLayer(filename)));
+
+  static readonly layer = Layer.unwrap(
+    Effect.gen(function* () {
+      const { dataDir } = yield* AppConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+
+      yield* fs.makeDirectory(dataDir, { recursive: true });
+      return GatewayDb.layerFile(path.join(dataDir, "gateway.db"));
+    }).pipe(toDbError("createDataDir")),
+  );
+}

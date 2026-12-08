@@ -1,0 +1,183 @@
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { Config, Context, Effect, FileSystem, Layer, Option, Path, Schema } from "effect";
+import { parse as parseYaml, YAMLParseError } from "yaml";
+
+import { DiscordId } from "./discord-id.ts";
+
+const REPO_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
+const DEFAULT_CONFIG_FILE = "~/.config/beansie-bot/config.yaml";
+const DEFAULT_DATA_DIR = "~/.local/share/beansie-bot";
+const DEFAULT_MODEL = "google/gemini-4-neon";
+const DEFAULT_DREAM_MODEL = "anthropic/claude-opus-5-5";
+
+const ModelId = Schema.String.check(
+  Schema.isPattern(/^[^\s/]+\/\S+$/u, {
+    expected: 'a model ID like "google/gemini-4-neon" or "cli/claude"',
+  }),
+);
+
+const BotToken = Schema.RedactedFromValue(Schema.NonEmptyString, { label: "discord.botToken" });
+
+const emptySection = Effect.succeed({});
+
+const DiscordConfig = Schema.Struct({
+  botToken: Schema.optional(BotToken),
+  guildId: Schema.optional(DiscordId),
+  allowedUserIds: Schema.NullOr(Schema.Array(DiscordId)).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+});
+
+const ModelsConfig = Schema.Struct({
+  default: ModelId.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_MODEL))),
+  dream: ModelId.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_DREAM_MODEL))),
+  channels: Schema.NullOr(Schema.Record(Schema.String, ModelId)).pipe(
+    Schema.withDecodingDefault(emptySection),
+  ),
+});
+
+const ConfigFile = Schema.Struct({
+  host: Schema.NonEmptyString.pipe(Schema.withDecodingDefault(Effect.succeed("127.0.0.1"))),
+  port: Schema.Port.pipe(Schema.withDecodingDefault(Effect.succeed(4242))),
+  dataDir: Schema.NonEmptyString.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_DATA_DIR))),
+  discord: Schema.NullOr(DiscordConfig).pipe(Schema.withDecodingDefault(emptySection)),
+  models: Schema.NullOr(ModelsConfig).pipe(Schema.withDecodingDefault(emptySection)),
+});
+
+interface NormalizedConfigFile {
+  readonly host: string;
+  readonly port: number;
+  readonly dataDir: string;
+  readonly discord: {
+    readonly botToken: (typeof BotToken)["Type"] | undefined;
+    readonly guildId: string | undefined;
+    readonly allowedUserIds: ReadonlyArray<string>;
+  };
+  readonly models: {
+    readonly default: string;
+    readonly dream: string;
+    readonly channels: Readonly<Record<string, string>>;
+  };
+}
+
+export class ConfigError extends Schema.TaggedError<ConfigError>()("ConfigError", {
+  message: Schema.String,
+}) {}
+
+const toEnvError = Effect.mapError(
+  (error: Config.ConfigError) =>
+    new ConfigError({ message: `Invalid environment variable:\n${error.cause.message}` }),
+);
+
+const decodeConfigFile = Schema.decodeUnknownSync(ConfigFile, {
+  errors: "all",
+  onExcessProperty: "error",
+});
+
+const expandHome = (target: string, path: Path.Path) => {
+  if (target === "~") {
+    return homedir();
+  }
+  if (target.startsWith("~/")) {
+    return path.join(homedir(), target.slice(2));
+  }
+  return target;
+};
+
+const resolvePath = (baseDir: string, target: string, path: Path.Path) =>
+  path.resolve(baseDir, expandHome(target, path));
+
+const formatFileError = (cause: unknown) => {
+  if (cause instanceof YAMLParseError) {
+    return cause.message.split("\n", 1).join("");
+  }
+  if (cause instanceof Error) {
+    return cause.message;
+  }
+  return String(cause);
+};
+
+const normalizeConfigFile = (raw: typeof ConfigFile.Type): NormalizedConfigFile => ({
+  host: raw.host,
+  port: raw.port,
+  dataDir: raw.dataDir,
+  discord: {
+    botToken: raw.discord?.botToken,
+    guildId: raw.discord?.guildId,
+    allowedUserIds: raw.discord?.allowedUserIds ?? [],
+  },
+  models: {
+    default: raw.models?.default ?? DEFAULT_MODEL,
+    dream: raw.models?.dream ?? DEFAULT_DREAM_MODEL,
+    channels: raw.models?.channels ?? {},
+  },
+});
+
+const parseConfigFile = (file: string, source: string) =>
+  Effect.try({
+    try: () =>
+      normalizeConfigFile(decodeConfigFile(parseYaml(source, { logLevel: "error" }) ?? {})),
+    catch: (cause) =>
+      new ConfigError({ message: `Invalid config in ${file}:\n${formatFileError(cause)}` }),
+  });
+
+const readConfigFile = Effect.fnUntraced(function* (baseDir: string, defaultConfigFile: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+
+  const explicitPath = yield* Config.option(Config.String("CONFIG_PATH")).pipe(toEnvError);
+  const file = resolvePath(
+    baseDir,
+    Option.getOrElse(explicitPath, () => defaultConfigFile),
+    path,
+  );
+
+  const source = yield* fs.readFileString(file).pipe(
+    Effect.catchReason("PlatformError", "NotFound", (_reason, error) =>
+      Option.isNone(explicitPath) ? Effect.succeed("") : Effect.fail(error),
+    ),
+    Effect.mapError(
+      (error) => new ConfigError({ message: `Could not read ${file}: ${error.message}` }),
+    ),
+  );
+
+  return yield* parseConfigFile(file, source);
+});
+
+const envOverlay = (file: NormalizedConfigFile) =>
+  Config.all({
+    host: Config.NonEmptyString("HOST").pipe(Config.withDefault(file.host)),
+    port: Config.Port("PORT").pipe(Config.withDefault(file.port)),
+    dataDir: Config.NonEmptyString("DATA_DIR").pipe(Config.withDefault(file.dataDir)),
+    discord: Config.all({
+      botToken: Config.schema(BotToken, "DISCORD_BOT_TOKEN").pipe(
+        Config.withDefault(file.discord.botToken),
+      ),
+      guildId: Config.schema(DiscordId, "DISCORD_GUILD_ID").pipe(
+        Config.withDefault(file.discord.guildId),
+      ),
+      allowedUserIds: Config.Array(
+        Schema.Trim.pipe(Schema.decodeTo(DiscordId)),
+        "ALLOWED_USER_IDS",
+      ).pipe(Config.withDefault(file.discord.allowedUserIds)),
+    }),
+    models: Config.succeed(file.models),
+  });
+
+const loadConfig = Effect.fnUntraced(function* (baseDir: string, defaultConfigFile: string) {
+  const path = yield* Path.Path;
+  const file = yield* readConfigFile(baseDir, defaultConfigFile);
+  const config = yield* envOverlay(file).pipe(toEnvError);
+  return { ...config, dataDir: resolvePath(baseDir, config.dataDir, path) };
+});
+
+export class AppConfig extends Context.Service<
+  AppConfig,
+  Effect.Success<ReturnType<typeof loadConfig>>
+>()("@beansie/server/AppConfig") {
+  static readonly layerFrom = (baseDir: string, defaultConfigFile = DEFAULT_CONFIG_FILE) =>
+    Layer.effect(AppConfig, loadConfig(baseDir, defaultConfigFile));
+
+  static readonly layer = AppConfig.layerFrom(REPO_ROOT);
+}

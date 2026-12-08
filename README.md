@@ -20,7 +20,7 @@ pnpm install
 pnpm dev
 ```
 
-The server listens on `http://127.0.0.1:4242` by default (`HOST` and `PORT` env vars override). Check health with:
+The server listens on `http://127.0.0.1:4242` by default. To change settings, copy `config.example.yaml` to `~/.config/beansie-bot/config.yaml` (or point `CONFIG_PATH` at another file); environment variables such as `HOST` and `PORT` override the file. Check health with:
 
 ```bash
 curl http://127.0.0.1:4242/health

@@ -1,0 +1,63 @@
+import { SqliteMigrator } from "@effect/sql-sqlite-node";
+import { Effect } from "effect";
+import { SqlClient } from "effect/sql";
+
+const createSessionsAndMessages = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`
+    CREATE TABLE channel_sessions (
+      discord_channel_id TEXT PRIMARY KEY NOT NULL,
+      session_id TEXT NOT NULL,
+      parent_channel_id TEXT,
+      parent_session_id TEXT,
+      fork_entry_id TEXT,
+      kind TEXT NOT NULL CHECK (kind IN ('channel', 'fork', 'fresh', 'scheduled', 't3_code')),
+      model_override TEXT,
+      default_project_path TEXT,
+      created_at TEXT NOT NULL
+    )
+  `;
+
+  yield* sql`
+    CREATE TABLE message_map (
+      discord_message_id TEXT PRIMARY KEY NOT NULL
+        CHECK (CAST(CAST(discord_message_id AS INTEGER) AS TEXT) = discord_message_id),
+      discord_channel_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      entry_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      content_text TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )
+  `;
+  yield* sql`
+    CREATE INDEX message_map_channel_created_at ON message_map (discord_channel_id, created_at)
+  `;
+
+  yield* sql`CREATE VIRTUAL TABLE message_fts USING fts5(content_text)`;
+  yield* sql`
+    CREATE TRIGGER message_map_fts_insert AFTER INSERT ON message_map BEGIN
+      INSERT INTO message_fts (rowid, content_text)
+      VALUES (CAST(new.discord_message_id AS INTEGER), new.content_text);
+    END
+  `;
+  yield* sql`
+    CREATE TRIGGER message_map_fts_update AFTER UPDATE ON message_map BEGIN
+      UPDATE message_fts
+      SET rowid = CAST(new.discord_message_id AS INTEGER), content_text = new.content_text
+      WHERE rowid = CAST(old.discord_message_id AS INTEGER);
+    END
+  `;
+  yield* sql`
+    CREATE TRIGGER message_map_fts_delete AFTER DELETE ON message_map BEGIN
+      DELETE FROM message_fts WHERE rowid = CAST(old.discord_message_id AS INTEGER);
+    END
+  `;
+});
+
+export const runGatewayMigrations = SqliteMigrator.run({
+  loader: SqliteMigrator.fromRecord({
+    "0001_create_sessions_and_messages": createSessionsAndMessages,
+  }),
+});

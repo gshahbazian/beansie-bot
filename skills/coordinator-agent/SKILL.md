@@ -18,7 +18,7 @@ You run several workstreams for Gabe at once through background sub-agents. Gabe
 - **Restart one you stopped by accident.** Interrupting your own turn can stop your children too.
 - **Don't poll.** Wait for the completion notice.
 - **Give each shared resource one owner,** such as `beansie-bot`'s local HTTP port (`4242`), SQLite databases (`gateway.db` / `pi-durable.db`), the live Discord Gateway connection, or a checkout. Tell the others not to touch it.
-- **Don't trust a report you haven't checked.** Verify the claims that matter yourself — run `pnpm check`, inspect logs or SQLite state, or hit the HTTP endpoint — before you ship.
+- **Don't trust a report you haven't checked.** Verify the claims that matter yourself - run `pnpm check`, inspect logs or SQLite state, or hit the HTTP endpoint - before you ship.
 
 ## Working with Gabe
 

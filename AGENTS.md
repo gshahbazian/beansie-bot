@@ -19,7 +19,8 @@ Guidance for coding agents working in `beansie-bot`.
 - **Linting & formatting:**
   - Strict `oxlint --type-aware --deny-warnings` extending `@cloudflare/oxlint-config` (backed by `tsrs`) and formatted with `oxfmt`.
   - Keep strict TypeScript (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`) clean without escape hatches.
-- **Style:**
+- **Style & testing:**
   - Always use straight quotes (`'` and `"`).
   - Prefer early returns and clear control flow over nested `if`/`else` chains or dense ternaries.
+  - Follow the `beansie-tests` skill for test rules.
   - Keep changes small, well-tested, and focused on the requested scope.

@@ -1,4 +1,4 @@
-# `beansie-bot` — Implementation Overview & Technology Stack
+# `beansie-bot` - Implementation Overview & Technology Stack
 
 > Companion to [001-project-spec.md](./001-project-spec.md).  
 > Defines the concrete runtime, libraries, package versions (verified on npm as of December 2026), Effect service graph, and implementation details for building `beansie-bot` on this Mac mini.
@@ -100,10 +100,10 @@ flowchart TB
      - `@earendil-works/pi-durable/env/node`
      - `@earendil-works/pi-durable/images/pi-images/node` for multimodal attachment handling
    - Exposes Effect-wrapped operations:
-     - `createSession(opts)` — create root session for a Discord channel, fresh thread, or scheduled job
-     - `forkSession(parentSessionId, entryId)` — fork a durable session at an exact message checkpoint when a Discord thread is created on a channel message
-     - `sendMessage(sessionId, input)` — returns an Effect `Stream` of turn events (text deltas, tool calls, tool results, completion)
-     - `abortTurn(sessionId)` — interrupts the active `Fiber` and cancels running tools on `/stop`
+     - `createSession(opts)` - create root session for a Discord channel, fresh thread, or scheduled job
+     - `forkSession(parentSessionId, entryId)` - fork a durable session at an exact message checkpoint when a Discord thread is created on a channel message
+     - `sendMessage(sessionId, input)` - returns an Effect `Stream` of turn events (text deltas, tool calls, tool results, completion)
+     - `abortTurn(sessionId)` - interrupts the active `Fiber` and cancels running tools on `/stop`
    - Uses `@earendil-works/pi-durable/tool-search` and `@earendil-works/pi-durable/codemode` so tool definitions scale cleanly as MCP servers grow.
 
 4. **`BackendRouter` (`@earendil-works/pi-ai@1.8.0` + CLI Adapters)**
@@ -185,14 +185,14 @@ beansie-bot/
 │   ├── 001-project-spec.md
 │   └── 002-implementation-overview.md
 └── packages/
-    ├── oxlint-effect/             # @beansie/oxlint-effect — vendored dmmulroy/anti-slop/src/effect rules (MIT)
+    ├── oxlint-effect/             # @beansie/oxlint-effect - vendored dmmulroy/anti-slop/src/effect rules (MIT)
     │   ├── package.json           # Depends only on @oxlint/plugins@^1.97.0
     │   └── src/
     │       ├── index.ts
     │       ├── rules/             # 5 Effect rules + unit tests
     │       └── shared/
     │           └── tagged-values.ts
-    └── server/                    # @beansie/server — Effect HTTP server, Discord gateway, pi-durable, scheduler, tools
+    └── server/                    # @beansie/server - Effect HTTP server, Discord gateway, pi-durable, scheduler, tools
         ├── package.json
         ├── tsconfig.json
         └── src/

@@ -1,6 +1,14 @@
-# `beansie-bot`
+<p align="center">
+  <img src="assets/logo.svg" alt="beansie-bot logo" width="140" />
+</p>
 
-Local macOS personal AI agent running as an Effect HTTP server with a private Discord interface, `@earendil-works/pi-durable` conversation forking, Git-versioned short-term/long-term Markdown memory with nightly dream consolidation, per-channel scheduled jobs, OpenCode Browse automation, and T3 Code delegation.
+<h1 align="center">beansie-bot</h1>
+
+<p align="center">
+  Local macOS personal AI agent running as an Effect HTTP server with a private Discord interface, <code>pi-durable</code> conversation forking, Git-versioned memory with nightly dream consolidation, per-channel scheduled jobs, OpenCode Browse automation, and T3 Code delegation.
+</p>
+
+---
 
 ## Quick Start
 

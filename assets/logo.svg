@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title">
+  <title id="title">beansie-bot</title>
+  <rect width="512" height="512" fill="#fff0d9"/>
+  <g transform="translate(0 15)">
+    <g stroke="#2a1611" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M256 226V176C256 144 234 128 206 126M256 176C256 144 278 128 306 126" fill="none"/>
+      <path d="M208 127C196 162 150 160 122 116C150 80 202 88 208 127Z" fill="#6f9e58"/>
+      <path d="M304 127C316 162 362 160 390 116C362 80 310 88 304 127Z" fill="#6f9e58"/>
+      <path d="M256 222C344 222 420 250 416 330C412 392 352 402 318 376C282 350 230 350 194 376C160 402 100 392 96 330C92 250 168 222 256 222Z" fill="#b5593c"/>
+    </g>
+    <path d="M128 296C138 270 162 256 194 251" fill="none" stroke="#e9a283" stroke-width="14" stroke-linecap="round"/>
+    <g fill="#2a1611">
+      <circle cx="208" cy="308" r="17"/>
+      <circle cx="304" cy="308" r="17"/>
+    </g>
+  </g>
+</svg>

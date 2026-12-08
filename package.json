@@ -1,0 +1,31 @@
+{
+  "name": "beansie-bot",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --filter @beansie/server dev",
+    "start": "pnpm --filter @beansie/server start",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "oxlint --type-aware --deny-warnings",
+    "lint:fix": "oxlint --type-aware --fix",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "test": "pnpm -r test",
+    "check": "pnpm fmt:check && pnpm lint && pnpm typecheck && pnpm test"
+  },
+  "devDependencies": {
+    "@beansie/oxlint-effect": "workspace:*",
+    "@cloudflare/oxlint-config": "^0.2.0",
+    "@types/node": "^22.0.0",
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0",
+    "tsrs": "^7.1.0-rc.2",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "packageManager": "pnpm@12.26.0"
+}

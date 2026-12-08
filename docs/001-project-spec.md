@@ -79,18 +79,19 @@ flowchart TB
 
 `beansie-bot` runs directly on this Mac mini as a local HTTP server managed by a user `LaunchAgent` (`~/Library/LaunchAgents/com.beansie-bot.server.plist`):
 
-| Capability | Setup |
-|---|---|
-| **Direct Bash & Shell Execution** | Spawns `/bin/zsh` directly (`child_process.spawn`) for files, git, scripts, Apple Shortcuts (`shortcuts run`), and local CLIs. |
-| **Protected Folders (`~/Desktop`, `~/Documents`, `~/Library/*`)** | Grant **Full Disk Access** to the local runtime binary (`node`/`bun`) in *System Settings → Privacy & Security → Full Disk Access*. |
-| **Real Browser Automation** | **OpenCode Browse** (`anomalyco/browse`): Rust MCP binary + local relay (`127.0.0.1:19988`) + Chromium Manifest V3 extension using Chrome's native `chrome.debugger` API (CDP). |
-| **24/7 Availability** | `sudo pmset -a sleep 0 displaysleep 0 disksleep 0 autorestart 1` keeps the Mac mini awake and auto-restarting after power loss. |
+| Capability                                                        | Setup                                                                                                                                                                           |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Direct Bash & Shell Execution**                                 | Spawns `/bin/zsh` directly (`child_process.spawn`) for files, git, scripts, Apple Shortcuts (`shortcuts run`), and local CLIs.                                                  |
+| **Protected Folders (`~/Desktop`, `~/Documents`, `~/Library/*`)** | Grant **Full Disk Access** to the local runtime binary (`node`/`bun`) in _System Settings → Privacy & Security → Full Disk Access_.                                             |
+| **Real Browser Automation**                                       | **OpenCode Browse** (`anomalyco/browse`): Rust MCP binary + local relay (`127.0.0.1:19988`) + Chromium Manifest V3 extension using Chrome's native `chrome.debugger` API (CDP). |
+| **24/7 Availability**                                             | `sudo pmset -a sleep 0 displaysleep 0 disksleep 0 autorestart 1` keeps the Mac mini awake and auto-restarting after power loss.                                                 |
 
 ---
 
 ## 4. Discord Connectivity & `pi-durable` Conversation Forking
 
 ### 4.1 Discord Transport
+
 - `discord.js` maintains an outbound persistent WebSocket connection (`wss://gateway.discord.gg`) from the Mac mini to Discord.
 - Discord pushes real-time events (`messageCreate`, `threadCreate`, `interactionCreate`, reactions) over that socket, and `beansie-bot` sends replies, edits, and file/screenshot uploads via outbound HTTPS REST (`discord.com/api/v10/...`).
 - Required Gateway Intents: `Guilds`, `GuildMessages`, `MessageContent`, `GuildMessageReactions`.
@@ -147,7 +148,9 @@ Built directly on **`@earendil-works/pi-durable`** with its SQLite storage backe
 `beansie-bot` supports switching LLM backends globally, per channel, per background job (`dream`), and live mid-thread via `/model`:
 
 ### Tier A — Native `@mariozechner/pi-ai` Providers
+
 Used directly by `@earendil-works/pi-durable`, normalizing wire protocols across:
+
 - **Anthropic** (API key or Claude Pro/Max OAuth)
 - **OpenAI** (API key or ChatGPT/Codex OAuth)
 - **Google Gemini** (API key / Vertex / OAuth)
@@ -155,15 +158,18 @@ Used directly by `@earendil-works/pi-durable`, normalizing wire protocols across
 - **Mid-session switching:** Automatically translates provider-specific reasoning/thinking blocks when switching between Anthropic, OpenAI, and Gemini mid-thread.
 
 ### Tier B — Local CLI Adapters (`claude`, `codex`, etc.)
+
 A thin `CliBackendAdapter` exposes local CLIs installed on this machine (`/Users/gabe/.local/bin/claude`, `/Users/gabe/.local/bin/codex`) behind the same streaming turn interface:
+
 - **Claude CLI:** `claude -p --output-format stream-json --verbose ...`
 - **Codex CLI:** `codex exec --json ...`
 
 ### Example Provider Config (`config.yaml`)
+
 ```yaml
 models:
   default: "anthropic/claude-sonnet-4-5"
-  dream: "anthropic/claude-opus-4-5"     # or "cli/claude" / "google/gemini-2.5-pro"
+  dream: "anthropic/claude-opus-4-5" # or "cli/claude" / "google/gemini-2.5-pro"
   channels:
     research: "google/gemini-2.5-pro"
     ops: "anthropic/claude-sonnet-4-5"
@@ -177,6 +183,7 @@ models:
 All storage paths are configurable via env/config.
 
 ### 6.1 Storage Layout
+
 ```text
 <DATA_DIR>/
 ├── pi-durable.db            # pi-durable SQLite DB (WAL): sessions, entries, forks, tool checkpoints
@@ -189,6 +196,7 @@ All storage paths are configurable via env/config.
 ```
 
 ### 6.2 `gateway.db` Tables
+
 - **`channel_sessions`**: `discord_channel_id` (PK), `session_id`, `parent_channel_id`, `parent_session_id`, `fork_entry_id`, `kind` (`channel` | `fork` | `fresh` | `scheduled` | `t3_code`), `model_override`, `default_project_path`, `created_at`.
 - **`message_map`**: `discord_message_id` (PK), `discord_channel_id`, `session_id`, `entry_id`, `role`, `content_text`, `created_at` — indexed by **`message_fts` (FTS5)** for cross-channel history search.
 - **`scheduled_jobs`**: `id` (PK), `discord_channel_id`, `name`, `prompt`, `schedule_kind` (`cron` | `interval` | `once`), `cron_expr`, `interval_ms`, `run_at`, `timezone`, `thread_mode` (`new_thread` | `dedicated_thread` | `channel`), `fresh_session` (bool), `dedicated_thread_id`, `model_override`, `enabled` (bool), `misfire_policy` (`run_once` | `skip`), `next_run_at`, `last_run_at`, `last_status`, `created_at`, `updated_at`.
@@ -198,6 +206,7 @@ All storage paths are configurable via env/config.
 - **`dream_runs`**: `id`, `started_at`, `finished_at`, `watermark_timestamp`, `git_commit_sha`, `summary`, `status`.
 
 ### 6.3 Local HTTP Endpoints (`127.0.0.1:4242`)
+
 - `GET /health` — server uptime, Discord gateway connection, OpenCode Browse relay status, active sessions, scheduled jobs & T3 threads.
 - `GET /sessions` / `GET /sessions/:id` — inspect sessions, active model, and fork trees.
 - `POST /sessions/:id/messages` — send a prompt programmatically (from `curl`, Raycast, Apple Shortcuts, cron).
@@ -211,6 +220,7 @@ All storage paths are configurable via env/config.
 ## 7. Memory Folder & Nightly "Dream" Job
 
 ### 7.1 Folder Layout (`memory/`)
+
 ```text
 memory/
 ├── .git/                    # Auto-committed before/after every dream run
@@ -223,11 +233,13 @@ memory/
 ```
 
 ### 7.2 Waking-State Memory Behavior
+
 1. **Shared context across every channel & thread:** All 4 core files load at the top of the system prompt (budget capped at **~6,000 tokens**), keeping stable long-term prefixes warm for prompt caching.
 2. **Live short-term notes:** During chat, `beansie-bot` uses a `note_short_term` tool to record open loops and active context in `short-term.md`.
 3. **Cross-channel recall:** `beansie-bot` uses `search_history(query, channel?)` backed by SQLite FTS5 to recall older details across all channels and forked threads.
 
 ### 7.3 Nightly "Dream" Pipeline (03:00 Local via `launchd` → `POST /dream`)
+
 1. **Gather:** Query all messages and turns across every Discord channel and thread since `dream_runs.watermark_timestamp`, grouped by channel and fork tree.
 2. **Snapshot:** Ensure `memory/` has a clean git commit before edits.
 3. **Consolidate (configured `dream` model — API or CLI):**
@@ -247,12 +259,13 @@ memory/
 
 ### 8.1 Core Tool Stack
 
-| Layer | Tool | Purpose |
-|---|---|---|
-| **1. Direct Bash & Local CLIs** | `bash` (zsh), file read/write, `shortcuts run`, `gh`, local scripts | Files, git, scripts, local services, Apple Shortcuts. |
-| **2. Real Browser Automation** | **OpenCode Browse** (`anomalyco/browse` via MCP `stdio`) | Web automation using your real logged-in browser profile (cookies, active sessions, extensions). |
+| Layer                           | Tool                                                                | Purpose                                                                                          |
+| ------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| **1. Direct Bash & Local CLIs** | `bash` (zsh), file read/write, `shortcuts run`, `gh`, local scripts | Files, git, scripts, local services, Apple Shortcuts.                                            |
+| **2. Real Browser Automation**  | **OpenCode Browse** (`anomalyco/browse` via MCP `stdio`)            | Web automation using your real logged-in browser profile (cookies, active sessions, extensions). |
 
 #### OpenCode Browse (`opencode.ai/browse`) Integration
+
 - **Architecture:** `beansie-bot` connects via MCP (`stdio`) to the native Rust `browse` binary, which talks over localhost (`127.0.0.1:19988`, pairing-key authenticated) to the Chromium Manifest V3 extension (Chrome, Brave, Arc, Edge; Firefox via WebDriver BiDi) via `chrome.debugger` (CDP).
 - **Install:**
   ```bash
@@ -262,21 +275,23 @@ memory/
 - **Capabilities:**
   - Uses your active logged-in sessions, cookies, and extensions.
   - Organizes agent tabs inside a collapsed background **"Agents"** tab group.
-  - Supports **human handoffs** for logins, 2FA, and payments — pausing until you click *Continue* while `beansie-bot` pings you in Discord.
+  - Supports **human handoffs** for logins, 2FA, and payments — pausing until you click _Continue_ while `beansie-bot` pings you in Discord.
   - Captures full-page screenshots, tab recordings, and HAR network exports for inline Discord upload.
 
 ### 8.2 Coding Delegation via T3 Code (Bound 1:1 to Discord Threads)
 
 Backed by the local `/Users/gabe/.local/bin/t3` CLI:
+
 - `t3 thread start <project> <message> --title ... --worktree <base> --branch <name> --provider ... --model ... --json`
 - `t3 thread send <thread-id> <message> --json`
 - `t3 thread show <thread-id> --messages 10 --json`
 - `t3 thread list --project <path> --json`
 
-Optionally paired with T3 Code's native HTTP MCP endpoint (`Cmd+K` → *Use T3 Code in another app (MCP)*) for `t3_project_list`, `scratch: true` threads, and `t3_thread_interrupt`.
+Optionally paired with T3 Code's native HTTP MCP endpoint (`Cmd+K` → _Use T3 Code in another app (MCP)_) for `t3_project_list`, `scratch: true` threads, and `t3_thread_interrupt`.
 
 **Discord ↔ T3 Code Flow:**
-1. Ask in `#coding` (or any channel): *"spin up a t3 thread on `my-app` to fix the OAuth refresh bug"*.
+
+1. Ask in `#coding` (or any channel): _"spin up a t3 thread on `my-app` to fix the OAuth refresh bug"_.
 2. `beansie-bot` launches `t3 thread start ... --worktree main --json` asynchronously and creates a dedicated Discord thread (e.g., `🔧 Fix OAuth refresh bug`) bound 1:1 to `t3_thread_id`.
 3. The background **T3 Thread Watcher** polls active threads every ~15–20s (`t3 thread show --json`). When a thread completes, fails, or pauses in `waiting` (asking a question or requesting approval), the watcher posts the update into that Discord thread and pings you.
 4. Replying in that Discord thread forwards directly to `t3 thread send <t3_thread_id>`.
@@ -288,17 +303,19 @@ Optionally paired with T3 Code's native HTTP MCP endpoint (`Cmd+K` → *Use T3 C
 Every Discord channel maintains its own list of scheduled jobs in `gateway.db`, allowing each channel (e.g., `#ops`, `#research`, `#coding`, `#proj-foo`) to run recurring or one-shot background workflows automatically on a timer.
 
 ### 9.1 Job Model & Execution
+
 - **Schedule Types:** Standard 5-field cron expressions (e.g., `0 8 * * 1-5` in local timezone), fixed intervals (e.g., every 4 hours), or one-shot timestamps (`run_at`).
 - **Saved Prompt & Context:** Each job stores a reusable prompt and optional `model_override` (defaulting to its channel's configured model and `default_project_path`).
 - **Thread Behavior (`thread_mode`):**
-  - `new_thread` *(default)*: Creates a fresh Discord thread inside the owning channel per run (e.g., `⏰ Daily PR triage — Dec 7`) bound to a new `pi-durable` session.
+  - `new_thread` _(default)_: Creates a fresh Discord thread inside the owning channel per run (e.g., `⏰ Daily PR triage — Dec 7`) bound to a new `pi-durable` session.
   - `dedicated_thread`: Reuses one persistent Discord thread for that job, with optional `fresh_session: true` to start a clean LLM context per run while keeping outputs in one thread.
   - `channel`: Posts and executes directly inside the channel's main `pi-durable` session.
 - **Full Agent Run & Interactive Follow-Up:** When a timer fires, the in-process scheduler claims the run atomically in SQLite, computes the next `next_run_at`, opens/resolves the Discord thread, and executes a **full `beansie-bot` agent turn** with access to `memory/`, `bash`, OpenCode Browse, and T3 Code delegation. Because the thread is bound to a real `pi-durable` session, you can jump into the thread afterward to ask follow-ups, steer, or fork further.
 - **Durability & Concurrency:** All schedules and `next_run_at` watermarks live in SQLite so restarts preserve every timer. Overlap guards ensure a slow run finishes before the same job triggers again, and `misfire_policy` (`run_once` or `skip`) governs behavior if the machine was offline across a scheduled tick.
 
 ### 9.2 Managing Scheduled Work
-- **Conversational Tool (`schedule_job`):** Ask `beansie-bot` directly in any channel (e.g., *"Every weekday at 8am, check my open GitHub PRs and summarize CI failures"*) — `beansie-bot` creates, lists, edits, pauses, deletes, or runs jobs scoped to that channel.
+
+- **Conversational Tool (`schedule_job`):** Ask `beansie-bot` directly in any channel (e.g., _"Every weekday at 8am, check my open GitHub PRs and summarize CI failures"_) — `beansie-bot` creates, lists, edits, pauses, deletes, or runs jobs scoped to that channel.
 - **Discord Slash Commands:**
   - `/schedule list` — show all scheduled jobs for the current channel (schedule, next run, status, prompt preview)
   - `/schedule add` — register a new job for the current channel

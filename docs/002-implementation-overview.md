@@ -7,20 +7,20 @@
 
 ## 1. Runtime & Core Stack Summary
 
-| Layer | Library / Technology | Verified Version | Role in `beansie-bot` |
-|---|---|---|---|
-| **JS/TS Runtime** | **Node.js** (`v26.14.0` installed) | `26.x` | Executes the server with native ESM, `WebSocket`, `node:sqlite`, and first-class `@earendil-works/pi-durable` Node adapters. |
-| **Package Manager** | **`pnpm`** (`12.26.0` installed) | `12.26.0` | Strict pnpm workspace (`pnpm-workspace.yaml`) managing root tooling and sub-packages (`packageManager: "pnpm@12.26.0"`). |
-| **Linting & Formatting** | **`oxlint`** + **`@cloudflare/oxlint-config`** + **`@oxlint/plugins`** + **`tsrs`** + **`oxfmt`** | `1.97.0` / `0.2.0` / `1.97.0` / `7.1.0-rc.2` / `0.82.0` | Strict type-aware linting using Cloudflare's Oxlint defaults, vendored Effect rules (`dmmulroy/anti-slop/src/effect`) scoped to Effect sub-packages, and formatting with `oxfmt`. |
-| **Application Framework & HTTP Server** | **`effect`** + **`@effect/platform-node`** | `4.2.1` | Core concurrency, structured lifecycle (`Layer.scoped`), typed errors, config, `effect/http-api` / `effect/http` server, SSE streaming, cron/schedules, and `effect/process`. |
-| **Gateway SQLite Layer** | **`@effect/sql-sqlite-node`** (`effect/sql`) | `4.2.1` | Typed SQLite (WAL) access and migrations for `gateway.db` (Discord bindings, FTS5 history, scheduled jobs, T3 threads, audit logs, dream runs). |
-| **Durable Agent Harness** | **`@earendil-works/pi-durable`** | `1.8.0` | Crash-safe multi-session conversation runtime on SQLite (`/storage/sqlite/node`), entry-level conversation forking, tool-call checkpointing, `/codemode`, and `/tool-search`. |
-| **Unified LLM Providers** | **`@earendil-works/pi-ai`** | `1.8.0` | Unified streaming & model discovery across Anthropic, OpenAI, Google Gemini, OpenRouter, and custom OpenAI-compatible endpoints (API keys + OAuth) with cross-provider thinking-block translation. |
-| **Discord Client** | **`discord.js`** | `14.28.1` | Outbound Gateway WebSocket client, REST message/thread/attachment APIs, slash commands, typing indicators, and reactions. |
-| **Real Browser Automation** | **`@opencode/browse`** (`anomalyco/browse`) | `0.3.1` | Native Rust CLI/MCP server + localhost relay (`127.0.0.1:19988`) + Chrome/Brave/Arc/Edge extension (`chrome.debugger` / CDP) driving your real logged-in browser profile. |
-| **MCP Client** | **`@modelcontextprotocol/sdk`** | `1.32.2` | Connects `beansie-bot` over `stdio` to `@opencode/browse` (and optionally over Streamable HTTP to T3 Code's MCP server). |
-| **Coding Orchestration** | **Local `t3` CLI** (`/Users/gabe/.local/bin/t3`) | local | Spawns, monitors, and messages T3 Code worktree threads (`t3 thread start/send/show/list --json`), bound 1:1 to Discord threads. |
-| **Config & Validation** | **`effect/schema`** + **`yaml`** | `4.2.1` | Runtime schema validation for `config.yaml`, HTTP API payloads, SQLite rows, tool inputs, and dream consolidation outputs. |
+| Layer                                   | Library / Technology                                                                              | Verified Version                                        | Role in `beansie-bot`                                                                                                                                                                              |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **JS/TS Runtime**                       | **Node.js** (`v26.14.0` installed)                                                                | `26.x`                                                  | Executes the server with native ESM, `WebSocket`, `node:sqlite`, and first-class `@earendil-works/pi-durable` Node adapters.                                                                       |
+| **Package Manager**                     | **`pnpm`** (`12.26.0` installed)                                                                  | `12.26.0`                                               | Strict pnpm workspace (`pnpm-workspace.yaml`) managing root tooling and sub-packages (`packageManager: "pnpm@12.26.0"`).                                                                           |
+| **Linting & Formatting**                | **`oxlint`** + **`@cloudflare/oxlint-config`** + **`@oxlint/plugins`** + **`tsrs`** + **`oxfmt`** | `1.97.0` / `0.2.0` / `1.97.0` / `7.1.0-rc.2` / `0.82.0` | Strict type-aware linting using Cloudflare's Oxlint defaults, vendored Effect rules (`dmmulroy/anti-slop/src/effect`) scoped to Effect sub-packages, and formatting with `oxfmt`.                  |
+| **Application Framework & HTTP Server** | **`effect`** + **`@effect/platform-node`**                                                        | `4.2.1`                                                 | Core concurrency, structured lifecycle (`Layer.scoped`), typed errors, config, `effect/http-api` / `effect/http` server, SSE streaming, cron/schedules, and `effect/process`.                      |
+| **Gateway SQLite Layer**                | **`@effect/sql-sqlite-node`** (`effect/sql`)                                                      | `4.2.1`                                                 | Typed SQLite (WAL) access and migrations for `gateway.db` (Discord bindings, FTS5 history, scheduled jobs, T3 threads, audit logs, dream runs).                                                    |
+| **Durable Agent Harness**               | **`@earendil-works/pi-durable`**                                                                  | `1.8.0`                                                 | Crash-safe multi-session conversation runtime on SQLite (`/storage/sqlite/node`), entry-level conversation forking, tool-call checkpointing, `/codemode`, and `/tool-search`.                      |
+| **Unified LLM Providers**               | **`@earendil-works/pi-ai`**                                                                       | `1.8.0`                                                 | Unified streaming & model discovery across Anthropic, OpenAI, Google Gemini, OpenRouter, and custom OpenAI-compatible endpoints (API keys + OAuth) with cross-provider thinking-block translation. |
+| **Discord Client**                      | **`discord.js`**                                                                                  | `14.28.1`                                               | Outbound Gateway WebSocket client, REST message/thread/attachment APIs, slash commands, typing indicators, and reactions.                                                                          |
+| **Real Browser Automation**             | **`@opencode/browse`** (`anomalyco/browse`)                                                       | `0.3.1`                                                 | Native Rust CLI/MCP server + localhost relay (`127.0.0.1:19988`) + Chrome/Brave/Arc/Edge extension (`chrome.debugger` / CDP) driving your real logged-in browser profile.                          |
+| **MCP Client**                          | **`@modelcontextprotocol/sdk`**                                                                   | `1.32.2`                                                | Connects `beansie-bot` over `stdio` to `@opencode/browse` (and optionally over Streamable HTTP to T3 Code's MCP server).                                                                           |
+| **Coding Orchestration**                | **Local `t3` CLI** (`/Users/gabe/.local/bin/t3`)                                                  | local                                                   | Spawns, monitors, and messages T3 Code worktree threads (`t3 thread start/send/show/list --json`), bound 1:1 to Discord threads.                                                                   |
+| **Config & Validation**                 | **`effect/schema`** + **`yaml`**                                                                  | `4.2.1`                                                 | Runtime schema validation for `config.yaml`, HTTP API payloads, SQLite rows, tool inputs, and dream consolidation outputs.                                                                         |
 
 ---
 
@@ -128,7 +128,7 @@ flowchart TB
    - Discovers tools dynamically via MCP `listTools()` and registers them into `ToolRegistry`:
      - Navigates and interacts inside your real logged-in browser profile in a collapsed background **"Agents"** tab group.
      - Surfaces full-page screenshots and captured artifacts so `DiscordService` uploads them inline into the active channel/thread.
-     - Detects human handoff states (login / 2FA / payment prompts) and posts a Discord mention so you can complete the handoff and click *Continue*.
+     - Detects human handoff states (login / 2FA / payment prompts) and posts a Discord mention so you can complete the handoff and click _Continue_.
 
 7. **`HostEnvironmentService` (`@earendil-works/pi-durable/tools` + `/env/node`)**
    - Lives directly inside **`packages/server`** (`packages/server/src/runtime/host-env.ts`) and runs directly on this Mac mini inside the `beansie-bot` server process.
@@ -264,6 +264,7 @@ Future sub-packages (such as a `packages/cli` client or `packages/web` dashboard
 ```
 
 ### Local Companion Tools (Installed Once on This Mac Mini)
+
 - **OpenCode Browse:** `@opencode/browse` (`0.3.1`) via `curl -fsSL https://opencode.ai/browse/install | bash` (or `pnpm add -g @opencode/browse && browse install`) + the Chrome Web Store extension.
 - **T3 Code CLI:** Already installed at `/Users/gabe/.local/bin/t3`.
 - **Optional Local LLM CLIs:** Already installed at `/Users/gabe/.local/bin/claude` and `/Users/gabe/.local/bin/codex`.

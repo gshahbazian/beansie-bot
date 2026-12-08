@@ -1,0 +1,14 @@
+{
+  "name": "@beansie/oxlint-effect",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx src/rules/no-manual-effect-error-tag.test.ts && tsx src/rules/no-manual-tag-comparison.test.ts && tsx src/rules/no-manual-tagged-construction.test.ts && tsx src/rules/no-service-constructor-imports.test.ts && tsx src/rules/prefer-effect-match.test.ts"
+  },
+  "dependencies": {
+    "@oxlint/plugins": "^1.97.0"
+  }
+}

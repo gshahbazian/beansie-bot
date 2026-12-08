@@ -1,0 +1,22 @@
+{
+  "name": "@beansie/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "^1.8.0",
+    "@earendil-works/pi-durable": "^1.8.0",
+    "@effect/platform-node": "^4.2.1",
+    "@effect/sql-sqlite-node": "^4.2.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "discord.js": "^14.28.1",
+    "effect": "^4.2.1",
+    "yaml": "^2.7.0"
+  }
+}

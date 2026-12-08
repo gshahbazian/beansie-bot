@@ -7,11 +7,19 @@ export default defineConfig({
   extends: [cloudflare],
   env: cloudflare.env,
   ignorePatterns: [...(cloudflare.ignorePatterns ?? []), "**/dist/**"],
+  jsPlugins: ["./packages/oxlint-beansie/src/index.ts"],
   rules: {
     ...cloudflare.rules,
+    "beansie/no-comments": "error",
   },
   overrides: [
     ...(cloudflare.overrides ?? []),
+    {
+      files: ["packages/oxlint-effect/**/*.ts"],
+      rules: {
+        "beansie/no-comments": "off",
+      },
+    },
     {
       files: effectPackageGlobs,
       jsPlugins: ["./packages/oxlint-effect/src/index.ts"],

@@ -1,0 +1,14 @@
+{
+  "name": "@beansie/oxlint-beansie",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx src/no-comments.test.ts"
+  },
+  "dependencies": {
+    "@oxlint/plugins": "^1.97.0"
+  }
+}

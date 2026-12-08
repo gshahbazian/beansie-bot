@@ -164,7 +164,7 @@ packages/server/src/runtime/
 ├── models.ts              # builtinModels({ credentials }) + CLI provider registration + BackendRouter
 ├── credentials.ts         # File-backed CredentialStore (<dataDir>/credentials.json, 0600)
 ├── cli-providers/
-│   ├── shared.ts          # TranscriptContext replay (getCurrentSystemPrompt), temp image cleanup, detached process-group runner, guaranteed terminal NDJSON -> AssistantMessageEventStream
+│   ├── shared.ts          # TranscriptContext replay (getCurrentSystemPrompt), temp image cleanup, detached process-group runner, guaranteed terminal JSONL -> AssistantMessageEventStream
 │   ├── claude.ts          # cli-claude Provider
 │   ├── codex.ts           # cli-codex Provider
 │   └── agy.ts             # cli-agy Provider
@@ -177,5 +177,5 @@ packages/server/src/runtime/
 1. **`PiDurableService` durability, fork, `cwd` & reopen recovery:** Create an ownerless conversation backed by SQLite + `@earendil-works/pi-ai`'s `faux` provider with a persisted `AgentDoc.cwd`, submit 2 turns, fork at Entry 1, confirm the fork inherits Entry 1 and `cwd` while the parent advances independently, close and reopen storage from disk, and verify resumed state and hydrated index.
 2. **`BackendRouter` & sanitized host environment:** Verify precedence, first-slash splitting for namespaced IDs (`openrouter/anthropic/claude-sonnet-4.6`), `cli/*` -> `cli-*/default` alias resolution, catalog validation errors, and prove a sentinel secret in `process.env` does **not** leak through `createSanitizedHostEnv` (`inheritEnv: false`).
 3. **CLI provider runner framing, wire fixtures, EOF & stubborn-descendant abort:**
-   - Using a tiny local mock script, prove `TranscriptContext` replay (`getCurrentSystemPrompt` + prior turns), NDJSON `text_delta` -> `done`, premature EOF -> terminal `error` (never hanging `result()`), and `AbortSignal` terminating a spawned `SIGTERM`-ignoring descendant in the process group even after the leader exits.
-   - Include one compact captured NDJSON fixture per CLI (`claude`, `codex`, `agy`) verifying each adapter's exact wire-event mapping to text deltas, status notices, and terminal success/failure.
+   - Using a tiny local mock script, prove `TranscriptContext` replay (`getCurrentSystemPrompt` + prior turns), JSONL `text_delta` -> `done`, premature EOF -> terminal `error` (never hanging `result()`), and `AbortSignal` terminating a spawned `SIGTERM`-ignoring descendant in the process group even after the leader exits.
+   - Include one compact captured JSONL fixture per CLI (`claude`, `codex`, `agy`) verifying each adapter's exact wire-event mapping to text deltas, status notices, and terminal success/failure.

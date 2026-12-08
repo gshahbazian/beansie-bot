@@ -109,7 +109,7 @@ flowchart TB
 4. **`BackendRouter` (`@earendil-works/pi-ai@1.8.0` + CLI Adapters)**
    - Resolves the active model for any turn using precedence: `session.model_override` → `job.model_override` → `channel.default_model` → `config.models.default`.
    - **Native `pi-ai` backends:** Direct wire adapters for `anthropic/*`, `openai/*`, `google/*`, `openrouter/*`, and custom OpenAI-compatible models, using either env API keys or `@earendil-works/pi-ai/oauth` tokens.
-   - **CLI adapters (`cli/claude`, `cli/codex`):** Implemented with `effect/process`, streaming NDJSON output (`claude -p --output-format stream-json --verbose`, `codex exec --json`) into the same internal event stream shape so any channel, session, or nightly dream pass can switch between APIs and CLIs seamlessly.
+   - **CLI adapters (`cli/claude`, `cli/codex`):** Implemented with `effect/process`, streaming JSONL output (`claude -p --output-format stream-json --verbose`, `codex exec --json`) into the same internal event stream shape so any channel, session, or nightly dream pass can switch between APIs and CLIs seamlessly.
 
 5. **`DiscordService` (`discord.js@14.28.1`)**
    - Managed via `Layer.scoped`: logs into the Discord Gateway on startup, registers guild slash commands via `REST` + `Routes.applicationGuildCommands`, and cleanly calls `client.destroy()` on shutdown.

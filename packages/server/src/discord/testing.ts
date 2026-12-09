@@ -1,0 +1,308 @@
+import { createModels } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { NodeServices } from "@effect/platform-node";
+import { ChannelType, MessageType, SnowflakeUtil } from "discord.js";
+import { ConfigProvider, Effect, FileSystem, Layer, Logger, Option, Schedule } from "effect";
+
+import { AppConfig } from "../config.ts";
+import { CliStatusBus } from "../runtime/cli-providers/status.ts";
+import { HostEnvironment } from "../runtime/host-env.ts";
+import { BackendRouter } from "../runtime/models.ts";
+import { PiDurableService } from "../runtime/pi-durable.ts";
+import { GatewayDb } from "../storage/gateway-db.ts";
+import { Transcripts } from "../storage/transcripts.ts";
+import { DiscordCommands } from "./commands.ts";
+import { DiscordRouter } from "./router.ts";
+import { ChannelSessions } from "./sessions.ts";
+import { DiscordError, DiscordTransport } from "./transport.ts";
+import type { Message } from "@earendil-works/pi-ai";
+import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import type { Scope } from "effect";
+import type { CommandRequest } from "./commands.ts";
+import type { DiscordChannel, InboundMessage, OutboundMessage } from "./transport.ts";
+
+export const GUILD = "100000000000000001";
+export const OWNER = "100000000000000002";
+export const STRANGER = "100000000000000003";
+export const BOT = "100000000000000004";
+
+interface StoredMessage extends InboundMessage {
+  readonly channel: DiscordChannel;
+  content: string;
+  replyTo: string | undefined;
+  readonly edits: Array<string>;
+  readonly files: Array<string>;
+  readonly reactions: Set<string>;
+  readonly reactionLog: Array<string>;
+}
+
+const unavailable = (operation: string) =>
+  new DiscordError({ operation, reason: "unavailable", message: `${operation}: not found` });
+
+export class FakeDiscord {
+  readonly channels = new Map<string, DiscordChannel>();
+  readonly messages = new Map<string, StoredMessage>();
+  readonly downloads = new Map<string, Uint8Array>();
+  failNextSend: ((payload: OutboundMessage) => boolean) | undefined;
+  #lastId = SnowflakeUtil.generate();
+
+  nextId() {
+    this.#lastId += 1n;
+    return String(this.#lastId);
+  }
+
+  addChannel(name: string) {
+    const channel: DiscordChannel = {
+      id: this.nextId(),
+      name,
+      type: ChannelType.GuildText,
+      parent: null,
+    };
+    this.channels.set(channel.id, channel);
+    return channel;
+  }
+
+  addThread(
+    parent: DiscordChannel,
+    { id = this.nextId(), name = "thread", isPrivate = false } = {},
+  ) {
+    const thread: DiscordChannel = {
+      id,
+      name,
+      type: isPrivate ? ChannelType.PrivateThread : ChannelType.PublicThread,
+      parent: { id: parent.id, name: parent.name, isText: true },
+    };
+    this.channels.set(thread.id, thread);
+    return thread;
+  }
+
+  post(channel: DiscordChannel, content: string, overrides: Partial<InboundMessage> = {}) {
+    const id = this.nextId();
+    const message: StoredMessage = {
+      id,
+      content,
+      createdTimestamp: SnowflakeUtil.timestampFrom(id),
+      attachments: [],
+      author: { id: OWNER, bot: false },
+      webhookId: null,
+      guildId: GUILD,
+      type: MessageType.Default,
+      ...overrides,
+      channel,
+      replyTo: undefined,
+      edits: [],
+      files: [],
+      reactions: new Set(),
+      reactionLog: [],
+    };
+    this.messages.set(id, message);
+    return message;
+  }
+
+  send(channel: DiscordChannel, { content, replyTo, files = [] }: OutboundMessage) {
+    const message = this.post(channel, content, { author: { id: BOT, bot: true } });
+    message.replyTo = replyTo;
+    message.files.push(...files.map((file) => file.content));
+    return message;
+  }
+
+  botMessages(channel: DiscordChannel) {
+    return [...this.messages.values()].filter(
+      (message) => message.channel.id === channel.id && message.author.bot,
+    );
+  }
+
+  replyTo(message: { readonly id: string }) {
+    return [...this.messages.values()].find(({ replyTo }) => replyTo === message.id);
+  }
+
+  readonly #channel = (operation: string, channelId: string) =>
+    Effect.suspend(() => {
+      const channel = this.channels.get(channelId);
+      return channel === undefined ? unavailable(operation) : Effect.succeed(channel);
+    });
+
+  readonly #message = (operation: string, messageId: string) =>
+    Effect.suspend(() => {
+      const message = this.messages.get(messageId);
+      return message === undefined ? unavailable(operation) : Effect.succeed(message);
+    });
+
+  readonly #maybeFailSend = (payload: OutboundMessage) =>
+    Effect.suspend(() => {
+      if (this.failNextSend?.(payload) !== true) {
+        return Effect.void;
+      }
+      this.failNextSend = undefined;
+      return new DiscordError({
+        operation: "sendMessage",
+        reason: "request_failed",
+        message: "Discord is briefly unreachable",
+      });
+    });
+
+  readonly #startThread = (parent: DiscordChannel, name: string, messageId?: string) => {
+    if (messageId === undefined) {
+      return Effect.sync(() => this.addThread(parent, { name }));
+    }
+    if (this.channels.has(messageId)) {
+      return new DiscordError({
+        operation: "createThread",
+        reason: "thread_exists",
+        message: "That message already has a thread",
+      });
+    }
+    return this.#message("createThread", messageId).pipe(
+      Effect.map(({ id }) => this.addThread(parent, { id, name })),
+    );
+  };
+
+  readonly layer = Layer.succeed(DiscordTransport, {
+    sendMessage: (channelId, payload) =>
+      this.#channel("sendMessage", channelId).pipe(
+        Effect.tap(() => this.#maybeFailSend(payload)),
+        Effect.map((channel) => this.send(channel, payload)),
+      ),
+    editMessage: (_channelId, messageId, { content, files = [] }) =>
+      this.#message("editMessage", messageId).pipe(
+        Effect.map((message) => {
+          message.content = content;
+          message.edits.push(content);
+          message.files.splice(0, Infinity, ...files.map((file) => file.content));
+          return message;
+        }),
+      ),
+    fetchMessage: (_channelId, messageId) => this.#message("fetchMessage", messageId),
+    fetchChannel: (channelId) => this.#channel("fetchChannel", channelId),
+    createThread: (channelId, { name, messageId }) =>
+      this.#channel("createThread", channelId).pipe(
+        Effect.flatMap((parent) => this.#startThread(parent, name, messageId)),
+      ),
+    addReaction: (_channelId, messageId, emoji) =>
+      this.#message("addReaction", messageId).pipe(
+        Effect.tap((message) => Effect.sync(() => message.reactions.add(emoji))),
+        Effect.tap((message) => Effect.sync(() => message.reactionLog.push(emoji))),
+        Effect.asVoid,
+      ),
+    removeReaction: (_channelId, messageId, emoji) =>
+      this.#message("removeReaction", messageId).pipe(
+        Effect.map((message) => message.reactions.delete(emoji)),
+        Effect.asVoid,
+      ),
+    sendTyping: () => Effect.void,
+    downloadAttachment: (url) =>
+      Effect.suspend(() => {
+        const bytes = this.downloads.get(url);
+        return bytes === undefined ? unavailable("downloadAttachment") : Effect.succeed(bytes);
+      }),
+    registerCommands: () => Effect.void,
+    botUserId: Effect.succeed(BOT),
+    pingMs: Effect.succeed(42),
+  });
+}
+
+export const setupDiscord = Effect.fnUntraced(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const baseDir = yield* fs.makeTempDirectoryScoped();
+  yield* fs.writeFileString(
+    `${baseDir}/config.yaml`,
+    `dataDir: ./data
+discord:
+  guildId: "${GUILD}"
+  allowedUserIds: ["${OWNER}"]
+models:
+  default: faux/small
+  channels:
+    research: faux/large
+`,
+  );
+
+  const faux = fauxProvider({
+    provider: "faux",
+    models: [{ id: "small" }, { id: "large" }],
+    tokensPerSecond: 400,
+  });
+  const models = createModels();
+  models.setProvider(faux.provider);
+
+  const discord = new FakeDiscord();
+  const layer = DiscordCommands.layer.pipe(
+    Layer.provideMerge(DiscordRouter.layer),
+    Layer.provideMerge(ChannelSessions.layer),
+    Layer.provideMerge(discord.layer),
+    Layer.provideMerge(PiDurableService.layer),
+    Layer.provideMerge(Layer.mergeAll(GatewayDb.layer, Transcripts.layer)),
+    Layer.provideMerge(BackendRouter.layerModels(models)),
+    Layer.provideMerge(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layerFrom(baseDir))),
+    Layer.provide(AppConfig.layerFrom(baseDir, "config.yaml")),
+    Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord({}))),
+  );
+  return { baseDir, discord, faux, layer };
+});
+
+export const runCommand = Effect.fnUntraced(function* (
+  channel: DiscordChannel,
+  name: string,
+  options: Readonly<Record<string, string>> = {},
+  userId: string = OWNER,
+) {
+  const commands = yield* DiscordCommands;
+  const replies: Array<string> = [];
+  const addReply = (content: string) =>
+    Effect.sync(() => {
+      replies.push(content);
+    });
+  const request: CommandRequest = {
+    name,
+    guildId: GUILD,
+    userId,
+    channelId: channel.id,
+    getOption: (option) => options[option] ?? null,
+    replyPrivately: addReply,
+    deferReply: () => Effect.void,
+    editReply: addReply,
+  };
+  yield* commands.handleCommand(request);
+  return replies.join("\n");
+});
+
+export const waitUntil = (isReady: () => boolean) =>
+  Effect.sync(isReady).pipe(
+    Effect.repeat({ until: (ready) => ready, schedule: Schedule.spaced("10 millis") }),
+    Effect.timeout("10 seconds"),
+  );
+
+const messageText = (message: Message) => {
+  if (message.role === "system") {
+    return [];
+  }
+  if (typeof message.content === "string") {
+    return [message.content];
+  }
+  return message.content.flatMap((block) => (block.type === "text" ? [block.text] : []));
+};
+
+export const echoPrompts: FauxResponseFactory = ({ messages }, _options, _state, model) => {
+  const prompts = messages.filter(({ role }) => role === "user").flatMap(messageText);
+  return fauxAssistantMessage(`${model.id} heard [${prompts.join(" | ")}]`);
+};
+
+export const longAnswer = (length: number) =>
+  fauxAssistantMessage("word ".repeat(length / 5).trim());
+
+export const handle = (message: InboundMessage) =>
+  Effect.flatMap(DiscordRouter, (router) => router.handleMessage(message));
+
+export const recoverTurns = Effect.flatMap(DiscordRouter, (router) => router.recoverTurns);
+
+export const getBinding = (channel: DiscordChannel) =>
+  Effect.flatMap(GatewayDb, (db) => db.getChannelSession(channel.id)).pipe(
+    Effect.map(Option.getOrUndefined),
+  );
+
+export const runScoped = <A, E>(
+  effect: Effect.Effect<A, E, NodeServices.NodeServices | Scope.Scope>,
+) =>
+  Effect.runPromise(
+    effect.pipe(Effect.scoped, Effect.provide([NodeServices.layer, Logger.layer([])])),
+  );

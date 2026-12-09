@@ -12,7 +12,7 @@
 host: "127.0.0.1"
 port: 4242
 
-# Holds gateway.db, transcripts/, and other durable state.
+# Holds gateway.db, transcripts/, attachments/, logs/, and other durable state.
 dataDir: "~/.local/share/beansie-bot"
 
 discord:
@@ -20,6 +20,7 @@ discord:
   # botToken: "your-bot-token"
 
   # Always quote Discord IDs. Unquoted, YAML reads them as numbers and they are rejected.
+  # Required when a bot token is set.
   # guildId: "123456789012345678"
 
   # Only these users can talk to the bot. Empty means nobody.
@@ -34,7 +35,7 @@ models:
   # Used by the nightly memory consolidation job.
   dream: "anthropic/claude-opus-5-5"
 
-  # Overrides by Discord channel name. Defaults to none.
+  # Overrides by Discord channel ID (quoted) or name. Threads inherit from their parent channel. Defaults to none.
   channels:
     research: "openai/gpt-6.2-sol"
     ops: "openai/gpt-6.2-sol"

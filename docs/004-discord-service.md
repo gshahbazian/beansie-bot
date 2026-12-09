@@ -75,7 +75,7 @@ Keep an in-memory `Semaphore.make(1)` per `discordChannelId`. `MessageCreate` ho
 2. Inserts the `discord_turns` row with `ON CONFLICT DO NOTHING`. If the row already exists, this is a duplicate event: stop.
 3. Saves attachments and calls `startTurn`.
 
-If step 3 fails (for example, a download error), post a failure notice, react `❌`, and set `completed_at`. On shutdown, leave the row unfinished instead.
+If step 3 fails (for example, a download error), post a failure notice, react `❌`, and set `completed_at`. On shutdown (`harness_closed` or fiber interruption), leave the row unfinished instead.
 
 It releases the permit before consuming the stream. `/fork`, `/new`, and `/model` take the same permit when they change a binding or model, so neither can change between routing and admission. `/stop` does not take it.
 
@@ -139,9 +139,10 @@ Recording a message means `Transcripts.append` first, then `GatewayDb.recordMess
 
 ### Recovery After a Restart
 
-On `ClientReady`, load `discord_turns` rows where `completed_at IS NULL`, in `created_at` order. For each row, fetch the Discord message, rebuild its input, and run the same turn handler with the stored `session_id` and `requestId`, admitting them one at a time. Live `MessageCreate` handlers wait on a `Latch` that opens once every row has been admitted or skipped, so a new message can never run ahead of an older one. Recovery waits for admission only, not for replies.
+On `ClientReady`, load `discord_turns` rows where `completed_at IS NULL`, in `created_at` order. For each row, fetch the Discord message and run the same turn handler with the stored `session_id` and `requestId`, admitting them one at a time. Live `MessageCreate` handlers wait on a `Latch` that opens once every row has been admitted or skipped, so a new message can never run ahead of an older one. Recovery waits for admission only, not for replies.
 
-- If the input was admitted before the crash, `startTurn` attaches to the running or settled submission. If not, it is admitted now.
+- If the input was admitted before the crash, `resumeTurn` attaches to the running or settled submission without downloading attachments again. A user message that is already recorded keeps its original text, even if it was edited since.
+- If it was not admitted, check the access gate and attachment limits again, then rebuild the input and admit it. If the message is no longer allowed, mark the row complete without running the model. Prompts posted by `/fork` are authored by the bot itself, so they skip the author check.
 - If `reply_message_id` is set, edit that message instead of posting a new one.
 - If the message or channel is gone or inaccessible, mark the row complete.
 - If a row fails for any other reason before admission, log it, leave it for the next start, and continue with the next row.
@@ -166,6 +167,7 @@ Delivery is at-least-once. If the process dies between Discord accepting a messa
   - Cap live preview edits at 1,950 characters (`head + "\n..."`) so in-flight edits never breach Discord's 2,000-character limit; full splitting or attachment upload happens once on final authoritative flush.
   - Transient Discord edit errors during live preview log a warning and retry on the next tick without aborting the `pi-durable` turn.
   - When the turn settles, stop the edit loop and wait for any in-flight edit before writing the final answer, stopped marker, or error, so a late preview edit can never overwrite it.
+- **Final writes:** retry each answer chunk, stopped marker, and failure notice on `request_failed`, up to 10 times with exponential backoff capped at 30 seconds. Shutdown can interrupt the wait, which leaves the row for recovery. `unavailable` (deleted channel or lost access) is permanent, so the row is marked complete.
 - **Typing indicator & reactions:**
   - Start a scoped typing fiber (`channel.sendTyping()` on `Schedule.spaced("8 seconds")`, best-effort) interrupted immediately when the turn settles.
   - Reactions (all best-effort, never failing a turn if permissions are missing):
@@ -201,7 +203,7 @@ All commands are registered at guild scope via `Routes.applicationGuildCommands(
 | **`/fork`**   | `name?: string`, `message_id?: string`, `prompt?: string` | Forks from `message_id` or the latest recorded message in the channel. Rejects a `message_id` whose recorded `discordChannelId` is not the current channel, so private thread history cannot be forked from elsewhere. An unfinished target gets the same "still working" reply as native forks. See below for thread creation.                                                                                               |
 | **`/new`**    | `name?: string`, `model?: string` (autocomplete)          | Validates `model` via `BackendRouter`, passes it to `createSession`, and stores it as the new binding's `modelOverride` (`null` when omitted). With `name` in a text channel, creates a standalone public thread bound to a fresh session (`kind: "fresh"`). Otherwise rebinds the current channel/thread to a fresh session, keeping `defaultProjectPath`. Older `message_map` rows stay, so older messages remain forkable. |
 | **`/model`**  | `model?: string` (autocomplete)                           | No arg: shows the effective model and its source (`session override` / `channel default` / `global default`). `default`: clears `model_override` and calls `setModel` with the resolved default. Any valid model ID: binds the channel if unbound, saves `model_override`, and calls `setModel`. Autocomplete returns up to 25 matches from `BackendRouter.listModels()`.                                                     |
-| **`/stop`**   | none                                                      | Calls `abortTurn(sessionId)` for the current channel/thread, cancelling the active run and withdrawing queued messages. Replies ephemerally if idle or unbound.                                                                                                                                                                                                                                                               |
+| **`/stop`**   | none                                                      | Calls `abortTurn(sessionId)` for the current channel/thread, cancelling the active run and withdrawing queued messages. Also aborts the sessions of unfinished turns in this channel, so it still works after `/new`. Replies ephemerally if idle or unbound.                                                                                                                                                                 |
 | **`/status`** | none                                                      | Ephemeral card: binding (`kind`, `sessionId`, fork lineage), model and its source, `cwd`, busy/idle, server uptime, and gateway ping.                                                                                                                                                                                                                                                                                         |
 
 `/fork` and named `/new` create the session first, then the Discord thread, then the binding, so the new thread is only unbound for one SQLite write after Discord returns it.
@@ -224,12 +226,15 @@ packages/server/src/discord/
 ├── format.ts              # 2,000-char code-fence-aware splitter, >6,000-char response.md packager, safe attachment filenames
 ├── transport.ts           # Minimal DiscordTransport interface (messages, edits, threads, reactions, typing, slash registration)
 ├── streamer.ts            # TurnEvent consumer, 800ms coalesced edit loop, typing & reaction lifecycle
-├── router.ts              # Per-channel semaphore, session binding, starter-message forking, attachment ingest, turn records, restart recovery
+├── sessions.ts            # ChannelSessions: per-channel semaphore, session binding, starter-message forking, model resolution
+├── attachments.ts         # Attachment limits, downloads, and UserInput building
+├── router.ts              # DiscordRouter: turn admission, message recording, restart recovery
 ├── commands.ts            # SlashCommandBuilder definitions, /model autocomplete, and /fork, /new, /model, /stop, /status handlers
-└── client.ts              # discord.js@14.28.1 Gateway/REST adapter + DiscordService Layer.effect (wired into index.ts)
+├── client.ts              # discord.js@14.28.1 Gateway/REST adapter + DiscordService Layer.effect (wired into index.ts)
+└── testing.ts             # In-memory DiscordTransport fake and shared test setup
 ```
 
-Part 3 also adds `logging.ts` (daily JSONL log files with 14-day retention, per [005-observability.md](./005-observability.md) step 1) and touches `storage/gateway-migrations.ts` and `storage/gateway-db.ts` (`discord_turns`), `storage/transcripts.ts` (dedupe in `readSince`), and `runtime/pi-durable.ts` (`startTurn`).
+Part 3 also adds `logging.ts` (daily JSONL log files with 14-day retention, per [005-observability.md](./005-observability.md) step 1) and `runtime/images.ts` (image fitting, so `discord/` never imports `pi-durable`), and touches `storage/gateway-migrations.ts` and `storage/gateway-db.ts` (`discord_turns`), `storage/transcripts.ts` (dedupe in `readSince`), and `runtime/pi-durable.ts` (`startTurn`).
 
 ### Golden Tests for Part 3 (per `beansie-tests`)
 

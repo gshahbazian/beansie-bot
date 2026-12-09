@@ -117,8 +117,8 @@ const makeTranscripts = Effect.gen(function* () {
     const fileNames = allFiles.filter((name) => DAILY_FILE.test(name) && name >= firstFile);
     const entries = yield* Effect.forEach(fileNames, readDailyFile);
 
-    return entries
-      .flat()
+    const lastById = new Map(entries.flat().map((entry) => [entry.discordMessageId, entry]));
+    return [...lastById.values()]
       .filter((entry) => DateTime.isGreaterThanOrEqualTo(entry.createdAt, since))
       .toSorted(byCreatedAt);
   }, toTranscriptError("readSince"));

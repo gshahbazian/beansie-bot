@@ -1,7 +1,16 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
-import { Context, DateTime, Effect, FileSystem, Layer, Path, Schema, String as Str } from "effect";
+import {
+  Context,
+  DateTime,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Path,
+  Schema,
+  String as Str,
+} from "effect";
 import { SqlClient, SqlSchema } from "effect/sql";
-import type { Option } from "effect";
 import type { SqlError } from "effect/sql";
 
 import { AppConfig } from "../config.ts";
@@ -25,6 +34,22 @@ export const ChannelSession = Schema.Struct({
 });
 
 export type ChannelSession = typeof ChannelSession.Type;
+
+export const DiscordTurn = Schema.Struct({
+  discordMessageId: DiscordId,
+  discordChannelId: DiscordId,
+  sessionId: Schema.NonEmptyString,
+  replyMessageId: Schema.NullOr(DiscordId),
+  createdAt: Schema.DateTimeUtcFromString,
+  completedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+});
+
+export type DiscordTurn = typeof DiscordTurn.Type;
+
+export type NewDiscordTurn = Pick<
+  DiscordTurn,
+  "discordMessageId" | "discordChannelId" | "sessionId"
+>;
 
 export interface SearchHistoryOptions {
   readonly discordChannelId?: string | undefined;
@@ -158,6 +183,54 @@ const makeGatewayDb = Effect.gen(function* () {
     `,
   });
 
+  const insertTurn = SqlSchema.findOneOption({
+    Request: DiscordTurn,
+    Result: DiscordTurn,
+    execute: (turn) => sql`
+      INSERT INTO discord_turns ${sql.insert(turn)}
+      ON CONFLICT (discord_message_id) DO NOTHING
+      RETURNING *
+    `,
+  });
+
+  const updateTurnReply = SqlSchema.void({
+    Request: Schema.Struct({ discordMessageId: DiscordId, replyMessageId: DiscordId }),
+    execute: ({ discordMessageId, replyMessageId }) => sql`
+      UPDATE discord_turns SET reply_message_id = ${replyMessageId}
+      WHERE discord_message_id = ${discordMessageId}
+    `,
+  });
+
+  const updateTurnCompleted = SqlSchema.void({
+    Request: Schema.Struct({
+      discordMessageId: DiscordId,
+      completedAt: Schema.DateTimeUtcFromString,
+    }),
+    execute: ({ discordMessageId, completedAt }) => sql`
+      UPDATE discord_turns SET completed_at = ${completedAt}
+      WHERE discord_message_id = ${discordMessageId} AND completed_at IS NULL
+    `,
+  });
+
+  const findUnfinishedTurns = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: DiscordTurn,
+    execute: () => sql`
+      SELECT * FROM discord_turns
+      WHERE completed_at IS NULL
+      ORDER BY created_at, CAST(discord_message_id AS INTEGER)
+    `,
+  });
+
+  const findUnfinishedTurn = SqlSchema.findOneOption({
+    Request: DiscordId,
+    Result: DiscordTurn,
+    execute: (id) => sql`
+      SELECT * FROM discord_turns
+      WHERE completed_at IS NULL AND (discord_message_id = ${id} OR reply_message_id = ${id})
+    `,
+  });
+
   const getChannelSession = Effect.fn("GatewayDb.getChannelSession")(
     (discordChannelId: string) => findChannelSession(discordChannelId),
     toDbError("getChannelSession"),
@@ -219,6 +292,33 @@ const makeGatewayDb = Effect.gen(function* () {
     toDbError("searchHistory"),
   );
 
+  const admitTurn = Effect.fn("GatewayDb.admitTurn")(function* (turn: NewDiscordTurn) {
+    const createdAt = yield* DateTime.now;
+    const row = { ...turn, replyMessageId: null, createdAt, completedAt: null };
+    return Option.isSome(yield* insertTurn(row));
+  }, toDbError("admitTurn"));
+
+  const setTurnReply = Effect.fn("GatewayDb.setTurnReply")(
+    (discordMessageId: string, replyMessageId: string) =>
+      updateTurnReply({ discordMessageId, replyMessageId }),
+    toDbError("setTurnReply"),
+  );
+
+  const completeTurn = Effect.fn("GatewayDb.completeTurn")(function* (discordMessageId: string) {
+    const completedAt = yield* DateTime.now;
+    yield* updateTurnCompleted({ discordMessageId, completedAt });
+  }, toDbError("completeTurn"));
+
+  const listUnfinishedTurns = Effect.fn("GatewayDb.listUnfinishedTurns")(
+    () => findUnfinishedTurns(),
+    toDbError("listUnfinishedTurns"),
+  );
+
+  const getUnfinishedTurn = Effect.fn("GatewayDb.getUnfinishedTurn")(
+    (messageOrReplyId: string) => findUnfinishedTurn(messageOrReplyId),
+    toDbError("getUnfinishedTurn"),
+  );
+
   return {
     getChannelSession,
     upsertChannelSession,
@@ -228,6 +328,11 @@ const makeGatewayDb = Effect.gen(function* () {
     getMessageByDiscordId,
     getRecentMessages,
     searchHistory,
+    admitTurn,
+    setTurnReply,
+    completeTurn,
+    listUnfinishedTurns,
+    getUnfinishedTurn,
   };
 });
 
@@ -288,6 +393,16 @@ export class GatewayDb extends Context.Service<
       query: string,
       options?: SearchHistoryOptions,
     ) => Effect.Effect<ReadonlyArray<MessageRecord>, DbError>;
+    readonly admitTurn: (turn: NewDiscordTurn) => Effect.Effect<boolean, DbError>;
+    readonly setTurnReply: (
+      discordMessageId: string,
+      replyMessageId: string,
+    ) => Effect.Effect<void, DbError>;
+    readonly completeTurn: (discordMessageId: string) => Effect.Effect<void, DbError>;
+    readonly listUnfinishedTurns: () => Effect.Effect<ReadonlyArray<DiscordTurn>, DbError>;
+    readonly getUnfinishedTurn: (
+      messageOrReplyId: string,
+    ) => Effect.Effect<Option.Option<DiscordTurn>, DbError>;
   }
 >()("@beansie/server/storage/GatewayDb") {
   static readonly layerSql = Layer.effect(GatewayDb, makeGatewayDb);

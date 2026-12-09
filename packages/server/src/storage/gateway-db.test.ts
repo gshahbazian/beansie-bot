@@ -82,7 +82,7 @@ describe("GatewayDb", () => {
       journalMode: [{ journalMode: "wal" }],
       synchronous: [{ synchronous: 2 }],
       foreignKeys: [{ foreignKeys: 1 }],
-      migrations: [{ migrationId: 1 }],
+      migrations: [{ migrationId: 1 }, { migrationId: 2 }],
     });
   });
 

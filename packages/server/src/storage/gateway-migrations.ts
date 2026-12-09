@@ -56,8 +56,27 @@ const createSessionsAndMessages = Effect.gen(function* () {
   `;
 });
 
+const createDiscordTurns = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`
+    CREATE TABLE discord_turns (
+      discord_message_id TEXT PRIMARY KEY NOT NULL,
+      discord_channel_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      reply_message_id TEXT,
+      created_at TEXT NOT NULL,
+      completed_at TEXT
+    )
+  `;
+  yield* sql`
+    CREATE INDEX discord_turns_unfinished ON discord_turns (created_at) WHERE completed_at IS NULL
+  `;
+});
+
 export const runGatewayMigrations = SqliteMigrator.run({
   loader: SqliteMigrator.fromRecord({
     "0001_create_sessions_and_messages": createSessionsAndMessages,
+    "0002_create_discord_turns": createDiscordTurns,
   }),
 });

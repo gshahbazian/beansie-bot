@@ -213,6 +213,37 @@ describe("PiDurableService", () => {
     await runScoped(Effect.scoped(program));
   }, 15_000);
 
+  it("replays a repeated request from its record instead of running it again", async () => {
+    const program = Effect.gen(function* () {
+      const { faux, layer } = yield* setup();
+      const laterTurns = Array.from({ length: 30 }, (_, index) => `later ${index}`);
+      faux.setResponses([
+        fauxAssistantMessage("first answer"),
+        ...laterTurns.map(() => fauxAssistantMessage("later answer")),
+      ]);
+
+      yield* Effect.gen(function* () {
+        const service = yield* PiDurableService;
+        const sessionId = yield* service.createSession();
+        const request = Stream.unwrap(
+          service.startTurn(sessionId, "one", { requestId: "request-1" }),
+        ).pipe(Stream.runCollect);
+
+        const original = yield* request;
+        yield* Effect.forEach(laterTurns, (input) => ask(sessionId, input));
+        const replayed = yield* request;
+
+        expect(replayed).toEqual([
+          original.find(TurnEvent.$is("Accepted")),
+          original.find(TurnEvent.$is("Completed")),
+        ]);
+        expect(faux.state.callCount).toBe(1 + laterTurns.length);
+      }).pipe(Effect.provide(layer));
+    });
+
+    await runScoped(Effect.scoped(program));
+  });
+
   it("answers a queued turn after the turn before it fails", async () => {
     const program = Effect.gen(function* () {
       const { faux, layer } = yield* setup();

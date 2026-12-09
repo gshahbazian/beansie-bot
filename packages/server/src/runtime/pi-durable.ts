@@ -47,8 +47,10 @@ import type {
   SubmissionRecord,
   UserInput,
 } from "@earendil-works/pi-durable";
+import type { Scope } from "effect";
 
 import { AppConfig } from "../config.ts";
+import { errorForLog } from "../logging.ts";
 import { cliExtension } from "./cli-extension.ts";
 import { CliStatusBus } from "./cli-providers/status.ts";
 import { HostEnvironment } from "./host-env.ts";
@@ -82,6 +84,10 @@ export interface CreateSessionOptions extends AgentOptions, ModelSelection {}
 
 export interface ForkSessionOptions extends AgentOptions {
   readonly modelId?: string | undefined;
+}
+
+export interface TurnOptions {
+  readonly requestId?: string;
 }
 
 export interface SessionMessage {
@@ -299,21 +305,22 @@ const parseId = <I extends Id<string>>(raw: string) => {
   return isId<I>(id) && String(id) === raw ? id : undefined;
 };
 
-const watchViews = (conversation: Conversation, operation: string) => {
-  const harnessClosed = (cause?: unknown) =>
-    new PiDurableError({
-      operation,
-      reason: "harness_closed",
-      message: "The harness closed before the turn finished",
-      cause,
-    });
+const harnessClosed = (operation: string, cause?: unknown) =>
+  new PiDurableError({
+    operation,
+    reason: "harness_closed",
+    message: "The harness closed before the turn finished",
+    cause,
+  });
 
-  return Effect.acquireRelease(
+const watchViews = (conversation: Conversation, operation: string) =>
+  Effect.acquireRelease(
     attempt(operation, () => conversation.watch(BACKGROUND_CONTEXT)),
     (watch) => Effect.promise(() => watch.stop()),
   ).pipe(
-    Effect.map((watch) =>
-      Stream.callback<ConversationView, PiDurableError>(
+    Effect.map((watch) => ({
+      lastEntryId: watch.value.entries.at(-1)?.id ?? 0,
+      views: Stream.callback<ConversationView, PiDurableError>(
         (queue) =>
           Effect.gen(function* () {
             yield* Effect.try({
@@ -323,16 +330,15 @@ const watchViews = (conversation: Conversation, operation: string) => {
                     Queue.offerUnsafe(queue, call.value);
                   }
                 }),
-              catch: harnessClosed,
+              catch: (cause) => harnessClosed(operation, cause),
             });
             yield* Effect.promise(() => watch.closed);
-            return yield* harnessClosed();
+            return yield* harnessClosed(operation);
           }),
         { bufferSize: Number.POSITIVE_INFINITY },
       ),
-    ),
+    })),
   );
-};
 
 const makePiDurable = Effect.fnUntraced(function* (
   openStorage: Effect.Effect<Storage, PiDurableError>,
@@ -347,7 +353,7 @@ const makePiDurable = Effect.fnUntraced(function* (
   registry.install(yield* cliExtension);
 
   const onReport = ({ error, ...info }: Report) => {
-    runFork(Effect.logError("pi-durable report", info, error));
+    runFork(Effect.logError("pi-durable report", info, errorForLog(error)));
   };
 
   const openHarness = (storage: Storage) =>
@@ -369,21 +375,32 @@ const makePiDurable = Effect.fnUntraced(function* (
       ),
     );
 
+  let isShuttingDown = false;
   const harness = yield* Effect.acquireRelease(
     openStorage.pipe(Effect.flatMap(openHarness)),
-    (opened) =>
-      attempt("close", () => opened.close(CLOSE_CONTEXT)).pipe(
+    (opened) => {
+      isShuttingDown = true;
+      return attempt("close", () => opened.close(CLOSE_CONTEXT)).pipe(
         Effect.catch((error) => Effect.logError(error)),
-      ),
+      );
+    },
   );
   harness.resume();
+
+  const reportClosed = (error: PiDurableError) =>
+    isShuttingDown ? harnessClosed(error.operation, error.cause) : error;
+
+  const callHarness = <A>(operation: string, run: (context: ChordContext) => Promise<A>) =>
+    attempt(operation, run).pipe(Effect.mapError(reportClosed));
 
   const findConversation = Effect.fnUntraced(function* (operation: string, sessionId: string) {
     const id = parseId<ConversationId>(sessionId);
     if (id === undefined) {
       return Option.none<Conversation>();
     }
-    const conversation = yield* attempt(operation, (context) => harness.conversation(id, context));
+    const conversation = yield* callHarness(operation, (context) =>
+      harness.conversation(id, context),
+    );
     return Option.fromUndefinedOr(conversation);
   });
 
@@ -406,7 +423,7 @@ const makePiDurable = Effect.fnUntraced(function* (
   ) {
     const id = parseId<EntryId>(entryId);
     if (id !== undefined) {
-      const page = yield* attempt(operation, (context) =>
+      const page = yield* callHarness(operation, (context) =>
         conversation.entries({ minEntryId: id, maxEntryId: id }, 1, undefined, context),
       );
       if (page.items.length > 0) {
@@ -430,7 +447,7 @@ const makePiDurable = Effect.fnUntraced(function* (
   ) {
     const { sessionModelOverride, jobModelOverride, channelName, ...agent } = options;
     const model = yield* resolveModelRef({ sessionModelOverride, jobModelOverride, channelName });
-    const conversation = yield* attempt("createSession", (context) =>
+    const conversation = yield* callHarness("createSession", (context) =>
       harness.createConversation({ ownership: OWNERLESS, agent: { ...agent, model } }, context),
     );
     return String(conversation.id);
@@ -449,7 +466,7 @@ const makePiDurable = Effect.fnUntraced(function* (
       const model = yield* resolveModelRef({ sessionModelOverride: modelId });
       agent = { ...overrides, model };
     }
-    const fork = yield* attempt("forkSession", (context) =>
+    const fork = yield* callHarness("forkSession", (context) =>
       parent.fork(at, { ownership: OWNERLESS, agent }, context),
     );
     return String(fork.id);
@@ -463,12 +480,12 @@ const makePiDurable = Effect.fnUntraced(function* (
     const conversation = yield* requireConversation("setModel", sessionId);
     const model = yield* resolveModelRef({ sessionModelOverride: modelId });
     const change = thinkingLevel === undefined ? { model } : { model, thinkingLevel };
-    yield* attempt("setModel", (context) => conversation.configure(change, context));
+    yield* callHarness("setModel", (context) => conversation.configure(change, context));
   });
 
   const abortTurn = Effect.fn("PiDurableService.abortTurn")(function* (sessionId: string) {
     const conversation = yield* requireConversation("abortTurn", sessionId);
-    yield* attempt("abortTurn", (context) => conversation.abort(context));
+    yield* callHarness("abortTurn", (context) => conversation.abort(context));
   });
 
   const getSession = Effect.fn("PiDurableService.getSession")(function* (sessionId: string) {
@@ -478,7 +495,7 @@ const makePiDurable = Effect.fnUntraced(function* (
     }
 
     const conversation = found.value;
-    const info = yield* attempt("getSession", async (context): Promise<SessionInfo> => {
+    const info = yield* callHarness("getSession", async (context): Promise<SessionInfo> => {
       const [agent, transcript, live, record] = await Promise.all([
         conversation.agent(context),
         conversation.context(context),
@@ -503,44 +520,107 @@ const makePiDurable = Effect.fnUntraced(function* (
     return Option.some(info);
   });
 
+  const settledEvents = Effect.fnUntraced(function* (
+    conversation: Conversation,
+    submission: SubmissionRecord,
+  ) {
+    const events: Array<TurnEvent> = [];
+    if (submission.entry !== undefined) {
+      events.push(TurnEvent.Accepted({ entryId: String(submission.entry) }));
+    }
+    const { answer } = submission;
+    if (answer === undefined) {
+      return Stream.concat(Stream.fromIterable(events), failUnanswered(submission));
+    }
+
+    const page = yield* callHarness("sendMessage", (context) =>
+      conversation.entries({ minEntryId: answer, maxEntryId: answer }, 1, undefined, context),
+    );
+    const text = page.items.map((entry) => textOf(assistantMessage(entry)?.content ?? [])).join("");
+    events.push(TurnEvent.Completed({ entryId: String(answer), text }));
+    return Stream.fromIterable(events);
+  });
+
+  const startTurn = Effect.fn("PiDurableService.startTurn")(function* (
+    sessionId: string,
+    input: UserInput,
+    options: TurnOptions = {},
+  ) {
+    const conversation = yield* requireConversation("sendMessage", sessionId);
+    const { lastEntryId, views } = yield* watchViews(conversation, "sendMessage").pipe(
+      Effect.mapError(reportClosed),
+    );
+    const statuses = yield* PubSub.subscribe(cliStatus);
+    const submission = yield* callHarness("sendMessage", (context) =>
+      conversation.submit({ ...options, type: "input", content: input }, context),
+    );
+
+    const admitted = yield* callHarness("sendMessage", (context) => submission.status(context));
+    if (wasSettledBefore(admitted, lastEntryId)) {
+      return yield* settledEvents(conversation, admitted);
+    }
+
+    const tracker = new TurnTracker(submission.id);
+    const cliToolUses = Stream.fromSubscription(statuses).pipe(
+      Stream.filter(({ submissionIds }) => submissionIds.includes(String(submission.id))),
+      Stream.map(({ invocationId, name, detail }) =>
+        TurnEvent.CliToolUse({ invocationId, name, detail }),
+      ),
+    );
+
+    return views.pipe(
+      Stream.mapEffect((view) =>
+        callHarness("sendMessage", (context) => submission.status(context)).pipe(
+          Effect.map((status) => {
+            const events = Stream.fromIterable(tracker.advance(view, status));
+            if (isUnsettled(view, submission.id)) {
+              return events;
+            }
+            return Stream.concat(events, failUnanswered(status));
+          }),
+        ),
+      ),
+      Stream.flatMap((events) => events),
+      Stream.merge(cliToolUses, { haltStrategy: "left" }),
+      Stream.takeUntil(TurnEvent.$is("Completed")),
+    );
+  });
+
+  const resumeTurn = Effect.fn("PiDurableService.resumeTurn")(function* (
+    sessionId: string,
+    requestId: string,
+  ) {
+    const conversation = yield* requireConversation("resumeTurn", sessionId);
+    const submission = yield* callHarness("resumeTurn", (context) =>
+      harness.commit((tx) => tx.submissionByRequest(conversation.id, requestId), context),
+    );
+    if (submission === undefined) {
+      return Option.none<Stream.Stream<TurnEvent, PiDurableError>>();
+    }
+    return Option.some(yield* startTurn(sessionId, "", { requestId }));
+  });
+
   const sendMessage = (sessionId: string, input: UserInput) =>
-    Stream.unwrap(
-      Effect.gen(function* () {
-        const conversation = yield* requireConversation("sendMessage", sessionId);
-        const views = yield* watchViews(conversation, "sendMessage");
-        const statuses = yield* PubSub.subscribe(cliStatus);
-        const submission = yield* attempt("sendMessage", (context) =>
-          conversation.submit({ type: "input", content: input }, context),
-        );
-        const tracker = new TurnTracker(submission.id);
-        const cliToolUses = Stream.fromSubscription(statuses).pipe(
-          Stream.filter(({ submissionIds }) => submissionIds.includes(String(submission.id))),
-          Stream.map(({ invocationId, name, detail }) =>
-            TurnEvent.CliToolUse({ invocationId, name, detail }),
-          ),
-        );
+    Stream.unwrap(startTurn(sessionId, input)).pipe(
+      Stream.withSpan("PiDurableService.sendMessage"),
+    );
 
-        return views.pipe(
-          Stream.mapEffect((view) =>
-            attempt("sendMessage", (context) => submission.status(context)).pipe(
-              Effect.map((status) => {
-                const events = Stream.fromIterable(tracker.advance(view, status));
-                if (isUnsettled(view, submission.id)) {
-                  return events;
-                }
-                return Stream.concat(events, failUnanswered(status));
-              }),
-            ),
-          ),
-          Stream.flatMap((events) => events),
-          Stream.merge(cliToolUses, { haltStrategy: "left" }),
-          Stream.takeUntil(TurnEvent.$is("Completed")),
-        );
-      }),
-    ).pipe(Stream.withSpan("PiDurableService.sendMessage"));
-
-  return { createSession, forkSession, setModel, sendMessage, abortTurn, getSession };
+  return {
+    createSession,
+    forkSession,
+    setModel,
+    startTurn,
+    resumeTurn,
+    sendMessage,
+    abortTurn,
+    getSession,
+  };
 });
+
+const wasSettledBefore = (submission: SubmissionRecord, lastEntryId: number) => {
+  const isSettled = submission.status === "done" || submission.status === "unanswered";
+  return isSettled && (submission.entry ?? 0) <= lastEntryId;
+};
 
 const failUnanswered = (submission: SubmissionRecord) => {
   if (submission.status !== "unanswered") {
@@ -572,6 +652,19 @@ export class PiDurableService extends Context.Service<
       modelId: string,
       thinkingLevel?: ModelThinkingLevel,
     ) => Effect.Effect<void, PiDurableError | BackendError>;
+    readonly startTurn: (
+      sessionId: string,
+      input: UserInput,
+      options?: TurnOptions,
+    ) => Effect.Effect<Stream.Stream<TurnEvent, PiDurableError>, PiDurableError, Scope.Scope>;
+    readonly resumeTurn: (
+      sessionId: string,
+      requestId: string,
+    ) => Effect.Effect<
+      Option.Option<Stream.Stream<TurnEvent, PiDurableError>>,
+      PiDurableError,
+      Scope.Scope
+    >;
     readonly sendMessage: (
       sessionId: string,
       input: UserInput,

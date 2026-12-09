@@ -79,7 +79,7 @@ Mounted alongside `BeansieApiLayer` using `HttpRouter.add` + `HttpServerResponse
 
 ---
 
-## 3. Optional OTLP Export, Spans & Header Secret Hygiene (`telemetry.ts` & `host-env.ts`)
+## 3. Optional OTLP Export & Spans (`telemetry.ts`)
 
 ### `TelemetryLayer` (`packages/server/src/telemetry.ts`)
 
@@ -108,18 +108,6 @@ Verified `effect@4.2.1` behavior & layer ordering:
 - Add child spans around `DiscordTransport.sendMessage` / `editMessage`, `PiDurableService.startTurn`, and `CliProvider.run` recording IDs, model, tool names, token counts (when returned), duration, and outcome.
 - **Privacy invariant for exported spans & logs:** Effect's OTLP tracer automatically serializes failed span causes into OTel status messages and exception events (including raw error text and stack traces), and OTLP log export ships structured log fields. At every traced and logged boundary - including `HarnessOptions.onReport` (`pi-durable.ts`) and `finishUnanswered` (`discord/streamer.ts`) - never let raw provider error strings or causes escape into exported spans or logs; export only safe error categories and outcomes (`PiDurableError.reason`, `BackendError._tag`, `DiscordError.reason`, `beansie.outcome`).
 
-### OTLP Header Secret Hygiene (`packages/server/src/runtime/host-env.ts` & `cli-providers/shared.ts`)
-
-`NodeExecutionEnv` has no constructor `inheritEnv` option, and its `shellEnv` overlays `process.env`; at execution time, `exec(..., { inheritEnv: false, env })` uses only `options.env` and ignores `shellEnv`.
-
-- Add a `sanitizedChildEnv()` helper in `host-env.ts` that returns a copy of `process.env` with these four keys removed:
-  - `OTEL_EXPORTER_OTLP_HEADERS`
-  - `OTEL_EXPORTER_OTLP_TRACES_HEADERS`
-  - `OTEL_EXPORTER_OTLP_LOGS_HEADERS`
-  - `OTEL_EXPORTER_OTLP_METRICS_HEADERS`
-- Wrap `NodeExecutionEnv.exec` in `host-env.ts` so every execution preserves an explicit caller opt-out (`const baseEnv = options?.inheritEnv === false ? {} : process.env`), strips those four keys from the **final merged** environment (`stripOtlpHeaders({ ...baseEnv, ...options?.env })`), and passes `inheritEnv: false`, ensuring ambient variables are never restored when a caller opted out and explicit `options.env` overrides cannot re-introduce the four headers.
-- Pass `env: sanitizedChildEnv()` and `extendEnv: false` to `ChildProcess.make` in `packages/server/src/runtime/cli-providers/shared.ts` so `bash` and local CLIs never read an OTel provider API key from the environment.
-
 ---
 
 ## 4. Server Composition (`packages/server/src/index.ts`)
@@ -143,7 +131,7 @@ packages/server/src/
 └── index.ts               # Full Phase 1 MainLive layer composition + loopback host guard
 ```
 
-Part 4 also touches `config.ts` / `config.example.yaml` (`discord.alertsChannelId`, loopback check), `storage/gateway-db.ts` (`ping`), `runtime/pi-durable.ts` (`listSessions`, `observeSession`), `runtime/host-env.ts` & `runtime/cli-providers/shared.ts` (`sanitizedChildEnv`, `inheritEnv: false`, `extendEnv: false`), and `discord/client.ts` (pre-recovery startup alert snapshot and `ShardReconnecting` / `ShardReady` / `ShardResume` events).
+Part 4 also touches `config.ts` / `config.example.yaml` (`discord.alertsChannelId`, loopback check), `storage/gateway-db.ts` (`ping`), `runtime/pi-durable.ts` (`listSessions`, `observeSession`), and `discord/client.ts` (pre-recovery startup alert snapshot and `ShardReconnecting` / `ShardReady` / `ShardResume` events).
 
 ### Golden Tests for Part 4 (per `beansie-tests`)
 
@@ -153,6 +141,5 @@ Part 4 also touches `config.ts` / `config.example.yaml` (`discord.alertsChannelI
    - `GET /sessions/:id/events` streams `hello`, `snapshot`, and live `delta` frames from a single watch attachment during an active turn and detaches cleanly on client disconnect.
 2. **`alerts.test.ts` - Downtime watermark & `#alerts` thresholds:**
    - Captures previous `<dataDir>/last-connected` and unfinished-turn count before recovery, posts startup notice without blocking recovery, posts reconnect notice when `ShardReconnecting` -> `ShardReady`/`ShardResume` >= 60s, suppresses reconnect notice when < 60s, and behaves as a clean no-op when `alertsChannelId` is unset.
-3. **`telemetry.test.ts` - OTLP export, privacy & header secret stripping:**
+3. **`telemetry.test.ts` - OTLP export & span/log privacy:**
    - `TelemetryLayer` composed over `LogFilesLive` preserves daily JSONL file logging, exports valid OTLP JSON trace/log payloads to a local mock HTTP server when `OTEL_EXPORTER_OTLP_ENDPOINT` + `OTEL_TRACES_EXPORTER=otlp` (+ `OTEL_LOGS_EXPORTER=otlp`) are set, verifies a sentinel provider error string is absent from **both** exported spans and exported logs (including `onReport` and `finishUnanswered`), and never fails a turn when the collector is unreachable.
-   - Sentinel `OTEL_EXPORTER_OTLP_HEADERS` (and per-signal `*_HEADERS`) are stripped from both `HostEnvironment.executionEnv().exec(...)` (`inheritEnv: false`) and `ChildProcess.make` (`extendEnv: false`) child environments.

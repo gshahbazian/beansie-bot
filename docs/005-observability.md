@@ -46,7 +46,6 @@ Replace the hardcoded `ok` with the real state: uptime, `DiscordService.getHealt
 - Add `Otlp.layerFromConfig` from `effect/observability`. It needs no new dependency and stays off until the standard variables are set, for example `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` and `OTEL_TRACES_EXPORTER=otlp`.
 - Add one root span per Discord turn with the same IDs as the logs, plus spans for each model call, tool call, and Discord send or edit. Record model, token counts, duration, and outcome.
 - **Destination is undecided on purpose:** traces will go to either a service running on the Mac mini or an external provider added later. Use only standard OTLP over HTTP, with no vendor SDK, so choosing or switching is a config change: the endpoint, plus `OTEL_EXPORTER_OTLP_HEADERS` for a provider's API key.
-- Treat that header as a secret. Add `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_LOGS_HEADERS`, and `OTEL_EXPORTER_OTLP_METRICS_HEADERS` to `SECRET_ENV_NAMES` in `host-env.ts` so they are stripped from the environment given to `bash` and the CLIs.
 - An unreachable destination must never slow down or fail a turn.
 
 ## Privacy

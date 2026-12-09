@@ -4,11 +4,12 @@
 # are the defaults unless noted. Unknown keys are rejected at startup.
 #
 # Environment variables override this file:
-#   HOST, PORT, DATA_DIR, DISCORD_BOT_TOKEN, DISCORD_GUILD_ID, ALLOWED_USER_IDS (comma-separated)
+#   HOST, PORT, DATA_DIR, DISCORD_BOT_TOKEN, DISCORD_GUILD_ID, DISCORD_ALERTS_CHANNEL_ID,
+#   ALLOWED_USER_IDS (comma-separated)
 #
 # CONFIG_PATH loads a different file. Relative paths resolve from the repository root.
 
-# Address the local HTTP API binds to.
+# Address the local HTTP API binds to. Must be a loopback address: 127.0.0.1, ::1, or localhost.
 host: "127.0.0.1"
 port: 4242
 
@@ -22,6 +23,9 @@ discord:
   # Always quote Discord IDs. Unquoted, YAML reads them as numbers and they are rejected.
   # Required when a bot token is set.
   # guildId: "123456789012345678"
+
+  # Channel for startup and reconnect notices. Without it, notices are only logged.
+  # alertsChannelId: "123456789012345678"
 
   # Only these users can talk to the bot. Empty means nobody.
   allowedUserIds: []

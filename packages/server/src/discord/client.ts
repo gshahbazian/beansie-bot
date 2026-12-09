@@ -25,8 +25,10 @@ import type {
   TextChannel,
 } from "discord.js";
 
+import { AlertsService } from "../alerts.ts";
 import { AppConfig } from "../config.ts";
 import { errorForLog } from "../logging.ts";
+import { traced } from "../telemetry.ts";
 import { COMMAND_DEFINITIONS, DiscordCommands } from "./commands.ts";
 import { DiscordRouter } from "./router.ts";
 import { ChannelSessions } from "./sessions.ts";
@@ -162,31 +164,38 @@ const makeTransport = Effect.fnUntraced(function* (client: Client, guildId: stri
     return described;
   });
 
-  const sendMessage = Effect.fnUntraced(function* (channelId: string, payload: OutboundMessage) {
-    const channel = yield* findChannel("sendMessage", channelId);
-    const options = toMessageOptions(payload);
-    const { replyTo } = payload;
-    const sent = yield* request("sendMessage", () => {
-      if (replyTo === undefined) {
-        return channel.send(options);
-      }
-      const reply = { messageReference: replyTo, failIfNotExists: false };
-      return channel.send({ ...options, reply });
-    });
-    return toSentMessage(sent);
-  });
+  const sendMessage = Effect.fnUntraced(
+    function* (channelId: string, payload: OutboundMessage) {
+      const channel = yield* findChannel("sendMessage", channelId);
+      const options = toMessageOptions(payload);
+      const { replyTo } = payload;
+      const sent = yield* request("sendMessage", () => {
+        if (replyTo === undefined) {
+          return channel.send(options);
+        }
+        const reply = { messageReference: replyTo, failIfNotExists: false };
+        return channel.send({ ...options, reply });
+      });
+      return toSentMessage(sent);
+    },
+    (effect, channelId) =>
+      traced("DiscordTransport.sendMessage", { "discord.channel_id": channelId })(effect),
+  );
 
-  const editMessage = Effect.fnUntraced(function* (
-    channelId: string,
-    messageId: string,
-    payload: OutboundMessage,
-  ) {
-    const channel = yield* findChannel("editMessage", channelId);
-    const edited = yield* request("editMessage", () =>
-      channel.messages.edit(messageId, { ...toMessageOptions(payload), attachments: [] }),
-    );
-    return toSentMessage(edited);
-  });
+  const editMessage = Effect.fnUntraced(
+    function* (channelId: string, messageId: string, payload: OutboundMessage) {
+      const channel = yield* findChannel("editMessage", channelId);
+      const edited = yield* request("editMessage", () =>
+        channel.messages.edit(messageId, { ...toMessageOptions(payload), attachments: [] }),
+      );
+      return toSentMessage(edited);
+    },
+    (effect, channelId, messageId) =>
+      traced("DiscordTransport.editMessage", {
+        "discord.channel_id": channelId,
+        "discord.message_id": messageId,
+      })(effect),
+  );
 
   const fetchMessage = Effect.fnUntraced(function* (channelId: string, messageId: string) {
     const channel = yield* findChannel("fetchMessage", channelId);
@@ -341,12 +350,14 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
   const services = yield* Layer.build(
     DiscordCommands.layer.pipe(
       Layer.provideMerge(DiscordRouter.layer),
-      Layer.provide(ChannelSessions.layer),
+      Layer.provideMerge(ChannelSessions.layer),
       Layer.provide(Layer.succeed(DiscordTransport, transport)),
     ),
   );
   const router = Context.get(services, DiscordRouter);
   const commands = Context.get(services, DiscordCommands);
+  const sessions = Context.get(services, ChannelSessions);
+  const alerts = yield* AlertsService;
   const runFork = yield* FiberSet.makeRuntime();
 
   const listen = <Event extends keyof ClientEvents>(
@@ -387,8 +398,19 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
     return Effect.void;
   };
 
+  const isGuildShard = (shardId: number) =>
+    shardId === (client.guilds.cache.get(guildId)?.shardId ?? 0);
+
+  const whenGuildShard = (shardId: number, effect: Effect.Effect<void>) =>
+    isGuildShard(shardId) ? effect : Effect.void;
+
   yield* listen(Events.ClientReady, () =>
     Effect.logInfo("Discord ready").pipe(
+      Effect.andThen(
+        alerts
+          .connected(transport.sendMessage)
+          .pipe(Effect.catchCause(() => Effect.logWarning("Could not prepare the startup notice"))),
+      ),
       Effect.andThen(
         Effect.all([registerCommands, router.recoverTurns], {
           concurrency: "unbounded",
@@ -405,22 +427,42 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
   yield* listen(Events.ShardError, (error) =>
     Effect.logError("Discord connection error", errorForLog(error)),
   );
-  yield* listen(Events.ShardDisconnect, ({ code }) =>
-    Effect.logError("Discord disconnected", { code }),
+  yield* listen(Events.ShardDisconnect, ({ code }, shardId) =>
+    Effect.logError("Discord disconnected", { code }).pipe(
+      Effect.andThen(whenGuildShard(shardId, alerts.reconnecting)),
+    ),
   );
-  yield* listen(Events.ShardReconnecting, () => Effect.logWarning("Discord reconnecting"));
-  yield* listen(Events.ShardReady, () => Effect.logInfo("Discord shard ready"));
-  yield* listen(Events.ShardResume, (_shardId, replayedEvents) =>
-    Effect.logInfo("Discord resumed", { replayedEvents }),
+  yield* listen(Events.ShardReconnecting, (shardId) =>
+    Effect.logWarning("Discord reconnecting").pipe(
+      Effect.andThen(whenGuildShard(shardId, alerts.reconnecting)),
+    ),
+  );
+  yield* listen(Events.ShardReady, (shardId) =>
+    Effect.logInfo("Discord shard ready").pipe(
+      Effect.andThen(whenGuildShard(shardId, alerts.reconnected(transport.sendMessage))),
+    ),
+  );
+  yield* listen(Events.ShardResume, (shardId, replayedEvents) =>
+    Effect.logInfo("Discord resumed", { replayedEvents }).pipe(
+      Effect.andThen(whenGuildShard(shardId, alerts.reconnected(transport.sendMessage))),
+    ),
   );
 
-  yield* request("login", () => client.login(Redacted.value(botToken)));
+  let hasLoginFailed = false;
+  yield* request("login", () => client.login(Redacted.value(botToken))).pipe(
+    Effect.catch((error) =>
+      Effect.sync(() => {
+        hasLoginFailed = true;
+      }).pipe(Effect.andThen(Effect.logError("Could not log in to Discord", errorForLog(error)))),
+    ),
+    Effect.forkScoped,
+  );
 
   const getHealth = Effect.sync((): DiscordHealth => {
     const botUserId = client.user?.id;
     const pingMs = shardPing(client);
     return {
-      status: shardHealth(client),
+      status: hasLoginFailed ? "disconnected" : shardHealth(client),
       guildId,
       ...(botUserId !== undefined && { botUserId }),
       ...(pingMs !== undefined && { pingMs }),
@@ -431,6 +473,7 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
     getHealth: () => getHealth,
     sendChannelMessage: transport.sendMessage,
     createThread: transport.createThread,
+    withChannelLock: sessions.withLock,
   };
 });
 
@@ -445,6 +488,7 @@ const disabledService = Effect.gen(function* () {
     getHealth: () => Effect.succeed({ status: "disabled" as const }),
     sendChannelMessage: () => disabled("sendMessage"),
     createThread: () => disabled("createThread"),
+    withChannelLock: <A, E, R>(_channelId: string, effect: Effect.Effect<A, E, R>) => effect,
   };
 });
 
@@ -473,6 +517,10 @@ export class DiscordService extends Context.Service<
       channelId: string,
       options: ThreadOptions,
     ) => Effect.Effect<DiscordChannel, DiscordError>;
+    readonly withChannelLock: <A, E, R>(
+      channelId: string,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<A, E, R>;
   }
 >()("@beansie/server/discord/DiscordService") {
   static readonly layer = Layer.effect(DiscordService, makeDiscordService).pipe(

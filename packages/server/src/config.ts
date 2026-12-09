@@ -10,6 +10,7 @@ const DEFAULT_CONFIG_FILE = "~/.config/beansie-bot/config.yaml";
 const DEFAULT_DATA_DIR = "~/.local/share/beansie-bot";
 const DEFAULT_MODEL = "google/gemini-4-neon";
 const DEFAULT_DREAM_MODEL = "anthropic/claude-opus-5-5";
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 
 const ModelId = Schema.String.check(
   Schema.isPattern(/^[^\s/]+\/\S+$/u, {
@@ -24,6 +25,7 @@ const emptySection = Effect.succeed({});
 const DiscordConfig = Schema.Struct({
   botToken: Schema.optional(BotToken),
   guildId: Schema.optional(DiscordId),
+  alertsChannelId: Schema.optional(DiscordId),
   allowedUserIds: Schema.NullOr(Schema.Array(DiscordId)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
@@ -52,6 +54,7 @@ interface NormalizedConfigFile {
   readonly discord: {
     readonly botToken: (typeof BotToken)["Type"] | undefined;
     readonly guildId: string | undefined;
+    readonly alertsChannelId: string | undefined;
     readonly allowedUserIds: ReadonlyArray<string>;
   };
   readonly models: {
@@ -105,6 +108,7 @@ const normalizeConfigFile = (raw: typeof ConfigFile.Type): NormalizedConfigFile 
   discord: {
     botToken: raw.discord?.botToken,
     guildId: raw.discord?.guildId,
+    alertsChannelId: raw.discord?.alertsChannelId,
     allowedUserIds: raw.discord?.allowedUserIds ?? [],
   },
   models: {
@@ -157,6 +161,9 @@ const envOverlay = (file: NormalizedConfigFile) =>
       guildId: Config.schema(DiscordId, "DISCORD_GUILD_ID").pipe(
         Config.withDefault(file.discord.guildId),
       ),
+      alertsChannelId: Config.schema(DiscordId, "DISCORD_ALERTS_CHANNEL_ID").pipe(
+        Config.withDefault(file.discord.alertsChannelId),
+      ),
       allowedUserIds: Config.Array(
         Schema.Trim.pipe(Schema.decodeTo(DiscordId)),
         "ALLOWED_USER_IDS",
@@ -169,6 +176,11 @@ const loadConfig = Effect.fnUntraced(function* (baseDir: string, defaultConfigFi
   const path = yield* Path.Path;
   const file = yield* readConfigFile(baseDir, defaultConfigFile);
   const config = yield* envOverlay(file).pipe(toEnvError);
+  if (!LOOPBACK_HOSTS.has(config.host)) {
+    return yield* new ConfigError({
+      message: `host must be a loopback address (127.0.0.1, ::1, or localhost), got "${config.host}"`,
+    });
+  }
   return { ...config, dataDir: resolvePath(baseDir, config.dataDir, path) };
 });
 

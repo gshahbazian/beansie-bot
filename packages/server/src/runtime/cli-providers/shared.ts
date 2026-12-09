@@ -26,6 +26,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { ChildProcessSpawner } from "effect/process";
 
+import { outcomeOf, traced } from "../../telemetry.ts";
 import type { CliToolStatus } from "./status.ts";
 
 const CLI_API = "cli";
@@ -578,9 +579,37 @@ export const createCliProvider = (adapter: CliAdapter, options: CliProviderOptio
       const events = createAssistantMessageEventStream();
       const writer = new MessageWriter(events, model, request, adapter.name);
       const reportToolUse = createToolReporter(request);
+      const toolNames = new Set<string>();
+      let usage: CliUsage | undefined;
+      let protocolOutcome: "pending" | "finished" | "failed" = "pending";
+      const runOutcome = (exit: Exit.Exit<unknown, unknown>) => {
+        if (Exit.isSuccess(exit) && protocolOutcome !== "finished") {
+          return "error";
+        }
+        return outcomeOf(exit);
+      };
+      const recordUsage = Effect.suspend(() =>
+        Effect.annotateCurrentSpan({
+          "beansie.tool_names": [...toolNames].join(","),
+          ...(usage !== undefined && {
+            "gen_ai.usage.input_tokens": usage.input,
+            "gen_ai.usage.output_tokens": usage.output,
+          }),
+        }),
+      );
       const run = runCli(adapter, binary, request, (event) => {
         writer.write(event);
+        if (CliEvent.$is("UsageReported")(event)) {
+          usage = event.usage;
+        }
+        if (CliEvent.$is("Finished")(event)) {
+          protocolOutcome = "finished";
+        }
+        if (CliEvent.$is("Failed")(event)) {
+          protocolOutcome = "failed";
+        }
         if (CliEvent.$is("ToolUse")(event)) {
+          toolNames.add(event.name);
           reportToolUse(event);
         }
       }).pipe(
@@ -591,6 +620,12 @@ export const createCliProvider = (adapter: CliAdapter, options: CliProviderOptio
               stderr: "",
             }),
           ),
+        ),
+        Effect.ensuring(recordUsage),
+        traced(
+          "CliProvider.run",
+          { "beansie.model": `${model.provider}/${model.id}`, "beansie.cli": adapter.id },
+          runOutcome,
         ),
       );
       const fiber = runFork(run, signal === undefined ? {} : { signal });

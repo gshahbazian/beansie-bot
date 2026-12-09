@@ -231,6 +231,11 @@ const makeGatewayDb = Effect.gen(function* () {
     `,
   });
 
+  const ping = Effect.fn("GatewayDb.ping")(
+    () => sql`SELECT 1`.pipe(Effect.asVoid),
+    toDbError("ping"),
+  );
+
   const getChannelSession = Effect.fn("GatewayDb.getChannelSession")(
     (discordChannelId: string) => findChannelSession(discordChannelId),
     toDbError("getChannelSession"),
@@ -320,6 +325,7 @@ const makeGatewayDb = Effect.gen(function* () {
   );
 
   return {
+    ping,
     getChannelSession,
     upsertChannelSession,
     setModelOverride,
@@ -370,6 +376,7 @@ export const gatewaySqlLayer = (filename: string) =>
 export class GatewayDb extends Context.Service<
   GatewayDb,
   {
+    readonly ping: () => Effect.Effect<void, DbError>;
     readonly getChannelSession: (
       discordChannelId: string,
     ) => Effect.Effect<Option.Option<ChannelSession>, DbError>;

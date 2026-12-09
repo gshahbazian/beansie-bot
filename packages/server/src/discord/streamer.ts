@@ -217,7 +217,7 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
       yield* clearProgress(turn);
       return "stopped" as const;
     }
-    yield* Effect.logWarning("Discord turn failed", errorForLog(error));
+    yield* Effect.logWarning("Discord turn failed", { reason: error.reason }, errorForLog(error));
     const notice = formatErrorNotice(error.message);
     yield* endWithNotice(notice, notice);
     yield* react(turn, "failed");

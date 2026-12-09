@@ -49,7 +49,7 @@ describe("AppConfig", () => {
     const { config } = await Effect.runPromise(
       load({
         yaml: `
-host: "0.0.0.0"
+host: "localhost"
 port: 5000
 discord:
   botToken: "file-token"
@@ -63,16 +63,21 @@ models:
           PORT: "6000",
           DATA_DIR: "~/beansie-data",
           DISCORD_BOT_TOKEN: "env-token",
+          DISCORD_ALERTS_CHANNEL_ID: "555555555555555555",
           ALLOWED_USER_IDS: ENV_USERS.join(", "),
         },
       }),
     );
 
     expect(config).toMatchObject({
-      host: "0.0.0.0",
+      host: "localhost",
       port: 6000,
       dataDir: `${homedir()}/beansie-data`,
-      discord: { guildId: "444444444444444444", allowedUserIds: ENV_USERS },
+      discord: {
+        guildId: "444444444444444444",
+        alertsChannelId: "555555555555555555",
+        allowedUserIds: ENV_USERS,
+      },
       models: {
         default: "google/gemini-4-neon",
         channels: { coding: "anthropic/claude-opus-5-5" },

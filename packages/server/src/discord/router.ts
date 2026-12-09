@@ -46,6 +46,18 @@ const logUnsentNotice = (error: Error) =>
 const messageLogs = (discordMessageId: string, discordChannelId: string) =>
   Effect.annotateLogs({ discordMessageId, discordChannelId });
 
+const turnSpan = (discordMessageId: string, discordChannelId: string, isRecovery: boolean) =>
+  Effect.withSpan("DiscordRouter.handleTurn", {
+    root: true,
+    attributes: {
+      "discord.message_id": discordMessageId,
+      "discord.channel_id": discordChannelId,
+      "beansie.recovered": isRecovery,
+    },
+  });
+
+const annotateOutcome = (outcome: string) => Effect.annotateCurrentSpan("beansie.outcome", outcome);
+
 const makeDiscordRouter = Effect.gen(function* () {
   const { discord } = yield* AppConfig;
   const db = yield* GatewayDb;
@@ -152,6 +164,10 @@ const makeDiscordRouter = Effect.gen(function* () {
   const deliver = Effect.fnUntraced(
     function* (turn: StartedTurn) {
       const { message, modelId } = turn;
+      yield* Effect.annotateCurrentSpan({
+        "beansie.session_id": turn.sessionId,
+        "beansie.model": modelId ?? "unknown",
+      });
       yield* Effect.logInfo("Discord turn started", { model: modelId });
       const [duration, outcome] = yield* streamTurn(
         {
@@ -180,6 +196,7 @@ const makeDiscordRouter = Effect.gen(function* () {
         ),
         Effect.timed,
       );
+      yield* annotateOutcome(outcome);
       yield* Effect.logInfo("Discord turn finished", {
         model: modelId,
         outcome,
@@ -195,24 +212,37 @@ const makeDiscordRouter = Effect.gen(function* () {
       yield* checkAttachmentLimits(message);
       const admission = yield* sessions.withLock(message.channel.id, admit(message));
       yield* Admission.$match(admission, {
-        Skipped: () => Effect.void,
+        Skipped: () => annotateOutcome("skipped"),
         Started: ({ turn }) => deliver(turn),
         Failed: ({ sessionId, error }) =>
-          failTurn(message, error).pipe(Effect.annotateLogs({ sessionId })),
+          failTurn(message, error).pipe(
+            Effect.andThen(annotateOutcome("failed")),
+            Effect.annotateLogs({ sessionId }),
+          ),
       });
     }).pipe(
       Effect.scoped,
       Effect.catchTag("RequestRejected", (rejection) =>
-        transport.sendMessage(message.channel.id, {
-          content: rejection.message,
-          replyTo: message.id,
-        }),
+        annotateOutcome("rejected").pipe(
+          Effect.andThen(
+            transport.sendMessage(message.channel.id, {
+              content: rejection.message,
+              replyTo: message.id,
+            }),
+          ),
+        ),
       ),
-      Effect.catch((error) => (isShutdown(error) ? Effect.void : replyFailure(message, error))),
+      Effect.catch((error) => {
+        if (isShutdown(error)) {
+          return annotateOutcome("interrupted");
+        }
+        return annotateOutcome("failed").pipe(Effect.andThen(replyFailure(message, error)));
+      }),
       Effect.catch(logUnsentNotice),
       Effect.asVoid,
       messageLogs(message.id, message.channel.id),
       Effect.provide(services),
+      turnSpan(message.id, message.channel.id, false),
     );
 
   const handleMessage = Effect.fnUntraced(function* (message: InboundMessage) {
@@ -287,6 +317,7 @@ const makeDiscordRouter = Effect.gen(function* () {
         Effect.catch((error) =>
           Effect.logError("Could not resume an unfinished turn", errorForLog(error)),
         ),
+        turnSpan(turn.discordMessageId, turn.discordChannelId, true),
         Effect.ensuring(Deferred.succeed(admitted, undefined)),
         Effect.forkIn(scope),
       );

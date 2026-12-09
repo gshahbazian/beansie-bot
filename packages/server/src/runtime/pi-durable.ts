@@ -37,7 +37,9 @@ import type {
   AgentChange,
   Conversation,
   ConversationId,
+  ConversationRecord,
   ConversationView,
+  Cursor,
   EntryId,
   EntryRecord,
   Id,
@@ -51,6 +53,7 @@ import type { Scope } from "effect";
 
 import { AppConfig } from "../config.ts";
 import { errorForLog } from "../logging.ts";
+import { errorCategory, traced } from "../telemetry.ts";
 import { cliExtension } from "./cli-extension.ts";
 import { CliStatusBus } from "./cli-providers/status.ts";
 import { HostEnvironment } from "./host-env.ts";
@@ -59,6 +62,7 @@ import type { BackendError, ModelSelection } from "./models.ts";
 
 const CLOSE_CONTEXT = withoutAbortSignal(BACKGROUND_CONTEXT);
 const OWNERLESS = { kind: "ownerless" } as const;
+const SCAN_PAGE_SIZE = 100;
 
 export class PiDurableError extends Schema.TaggedError<PiDurableError>()("PiDurableError", {
   operation: Schema.String,
@@ -106,6 +110,43 @@ export interface SessionInfo {
   readonly messages: ReadonlyArray<SessionMessage>;
 }
 
+export interface SessionSummary {
+  readonly sessionId: string;
+  readonly parentSessionId: string | null;
+  readonly forkEntryId: string | null;
+}
+
+export interface SessionSnapshot {
+  readonly sessionId: string;
+  readonly modelId: string | null;
+  readonly cwd: string;
+  readonly busy: boolean;
+  readonly messageCount: number;
+  readonly lastEntryId: string | null;
+}
+
+export interface CommittedEntry {
+  readonly entryId: string;
+  readonly kind: string;
+  readonly messages: ReadonlyArray<Message>;
+}
+
+export interface LiveStatus {
+  readonly text: string;
+  readonly toolNames: ReadonlyArray<string>;
+}
+
+export interface SessionDelta {
+  readonly entries: ReadonlyArray<CommittedEntry>;
+  readonly busy: boolean;
+  readonly live: LiveStatus | null;
+}
+
+export interface SessionObservation {
+  readonly snapshot: SessionSnapshot;
+  readonly deltas: Stream.Stream<SessionDelta, PiDurableError>;
+}
+
 export type TurnEvent = Data.TaggedEnum<{
   readonly Accepted: { readonly entryId: string };
   readonly TextDelta: { readonly text: string };
@@ -142,6 +183,7 @@ const LiveTurn = Schema.Struct({
               type: Schema.String,
               text: Schema.optional(Schema.String),
               thinking: Schema.optional(Schema.String),
+              name: Schema.optional(Schema.String),
             }),
           ),
         }),
@@ -161,6 +203,38 @@ const liveTurn = (view: ConversationView, submissionId: SubmissionId) => {
   const live = decodeLiveTurn(view.docs[LiveDoc.definition.kind]);
   return Option.filter(live, ({ run }) => run?.inputs.includes(submissionId) === true);
 };
+
+const isBusy = (view: ConversationView) =>
+  Option.exists(decodeLiveTurn(view.docs[LiveDoc.definition.kind]), ({ run }) => run !== undefined);
+
+const liveStatus = (view: ConversationView): LiveStatus | null => {
+  const live = decodeLiveTurn(view.docs[LiveDoc.definition.kind]);
+  if (Option.isNone(live) || live.value.run === undefined) {
+    return null;
+  }
+  const content = live.value.generation?.message?.content ?? [];
+  return {
+    text: textOf(content),
+    toolNames: content.flatMap((block) => (block.name === undefined ? [] : [block.name])),
+  };
+};
+
+const toCommittedEntry = (entry: EntryRecord): CommittedEntry => ({
+  entryId: String(entry.id),
+  kind: entry.kind,
+  messages: (entry.model ?? []).filter((message) => message.role !== "system"),
+});
+
+const toSessionSummary = (record: ConversationRecord): SessionSummary => ({
+  sessionId: String(record.id),
+  parentSessionId: record.parent === undefined ? null : String(record.parent.conversationId),
+  forkEntryId: record.parent === undefined ? null : String(record.parent.at),
+});
+
+const isAfter = (id: EntryId, after: EntryId | undefined) => after === undefined || id > after;
+
+const isSameLive = (left: LiveStatus | null, right: LiveStatus | null) =>
+  left?.text === right?.text && left?.toolNames.join("\n") === right?.toolNames.join("\n");
 
 const isUnsettled = (view: ConversationView, submissionId: SubmissionId) => {
   const queued = decodeQueuedTurns(view.docs[InboxDoc.definition.kind]);
@@ -319,6 +393,7 @@ const watchViews = (conversation: Conversation, operation: string) =>
     (watch) => Effect.promise(() => watch.stop()),
   ).pipe(
     Effect.map((watch) => ({
+      initial: watch.value,
       lastEntryId: watch.value.entries.at(-1)?.id ?? 0,
       views: Stream.callback<ConversationView, PiDurableError>(
         (queue) =>
@@ -352,8 +427,8 @@ const makePiDurable = Effect.fnUntraced(function* (
   registry.install(createCodingTools());
   registry.install(yield* cliExtension);
 
-  const onReport = ({ error, ...info }: Report) => {
-    runFork(Effect.logError("pi-durable report", info, errorForLog(error)));
+  const onReport = (report: Report) => {
+    runFork(logReport(report));
   };
 
   const openHarness = (storage: Storage) =>
@@ -520,6 +595,104 @@ const makePiDurable = Effect.fnUntraced(function* (
     return Option.some(info);
   });
 
+  const listSessions = Effect.fn("PiDurableService.listSessions")(function* () {
+    const records = yield* callHarness("listSessions", (context) =>
+      harness.commit(async (tx) => {
+        const found: Array<ConversationRecord> = [];
+        let cursor: Cursor | undefined;
+        do {
+          const page = await tx.scanConversations({}, SCAN_PAGE_SIZE, cursor);
+          found.push(...page.items);
+          cursor = page.next;
+        } while (cursor !== undefined);
+        return found;
+      }, context),
+    );
+    return records.filter((record) => record.owner === undefined).map(toSessionSummary);
+  });
+
+  const entriesAfter = (conversation: Conversation, after: EntryId | undefined, upTo: EntryId) =>
+    callHarness("observeSession", async (context) => {
+      const query = { maxEntryId: upTo, order: "ascending" as const };
+      const range = after === undefined ? query : { ...query, minEntryId: after };
+      const found: Array<EntryRecord> = [];
+      let cursor: Cursor | undefined;
+      do {
+        const page = await conversation.entries(range, SCAN_PAGE_SIZE, cursor, context);
+        found.push(...page.items);
+        cursor = page.next;
+      } while (cursor !== undefined);
+      return found.filter((entry) => isAfter(entry.id, after));
+    });
+
+  const missedEntries = (
+    conversation: Conversation,
+    view: ConversationView,
+    after: EntryId | undefined,
+  ) => {
+    if (view.before === undefined || !isAfter(view.before, after)) {
+      return Effect.succeed([]);
+    }
+    return entriesAfter(conversation, after, view.before);
+  };
+
+  const readSnapshot = Effect.fnUntraced(function* (
+    conversation: Conversation,
+    view: ConversationView,
+  ) {
+    const lastEntryId = view.entries.at(-1)?.id ?? view.before;
+    return yield* callHarness("observeSession", async (context): Promise<SessionSnapshot> => {
+      const [agent, transcript] = await Promise.all([
+        conversation.agent(context),
+        lastEntryId === undefined ? undefined : conversation.context(context, { at: lastEntryId }),
+      ]);
+      const messageCount = (transcript?.contributions ?? [])
+        .flat()
+        .filter((message) => message.role !== "system").length;
+      return {
+        sessionId: String(conversation.id),
+        modelId: agent.model === undefined ? null : formatModelId(agent.model),
+        cwd: agent.cwd ?? host.defaultCwd,
+        busy: isBusy(view),
+        messageCount,
+        lastEntryId: lastEntryId === undefined ? null : String(lastEntryId),
+      };
+    });
+  });
+
+  const observeSession = Effect.fn("PiDurableService.observeSession")(function* (
+    sessionId: string,
+  ) {
+    const conversation = yield* requireConversation("observeSession", sessionId);
+    const { initial, views } = yield* watchViews(conversation, "observeSession").pipe(
+      Effect.mapError(reportClosed),
+    );
+    const snapshot = yield* readSnapshot(conversation, initial);
+
+    let lastEmitted = initial.entries.at(-1)?.id ?? initial.before;
+    let lastBusy = snapshot.busy;
+    let lastLive = liveStatus(initial);
+
+    const toDelta = Effect.fnUntraced(function* (view: ConversationView) {
+      const missed = yield* missedEntries(conversation, view, lastEmitted);
+      const after = lastEmitted;
+      const fresh = [...missed, ...view.entries].filter((entry) => isAfter(entry.id, after));
+      lastEmitted = fresh.at(-1)?.id ?? lastEmitted;
+      const busy = isBusy(view);
+      const live = liveStatus(view);
+      const isUnchanged = fresh.length === 0 && busy === lastBusy && isSameLive(live, lastLive);
+      lastBusy = busy;
+      lastLive = live;
+      if (isUnchanged) {
+        return [];
+      }
+      return [{ entries: fresh.map(toCommittedEntry), busy, live } satisfies SessionDelta];
+    });
+
+    const deltas = views.pipe(Stream.mapEffect(toDelta), Stream.flattenIterable);
+    return { snapshot, deltas } satisfies SessionObservation;
+  });
+
   const settledEvents = Effect.fnUntraced(function* (
     conversation: Conversation,
     submission: SubmissionRecord,
@@ -541,50 +714,50 @@ const makePiDurable = Effect.fnUntraced(function* (
     return Stream.fromIterable(events);
   });
 
-  const startTurn = Effect.fn("PiDurableService.startTurn")(function* (
-    sessionId: string,
-    input: UserInput,
-    options: TurnOptions = {},
-  ) {
-    const conversation = yield* requireConversation("sendMessage", sessionId);
-    const { lastEntryId, views } = yield* watchViews(conversation, "sendMessage").pipe(
-      Effect.mapError(reportClosed),
-    );
-    const statuses = yield* PubSub.subscribe(cliStatus);
-    const submission = yield* callHarness("sendMessage", (context) =>
-      conversation.submit({ ...options, type: "input", content: input }, context),
-    );
+  const startTurn = Effect.fnUntraced(
+    function* (sessionId: string, input: UserInput, options: TurnOptions = {}) {
+      const conversation = yield* requireConversation("sendMessage", sessionId);
+      const { lastEntryId, views } = yield* watchViews(conversation, "sendMessage").pipe(
+        Effect.mapError(reportClosed),
+      );
+      const statuses = yield* PubSub.subscribe(cliStatus);
+      const submission = yield* callHarness("sendMessage", (context) =>
+        conversation.submit({ ...options, type: "input", content: input }, context),
+      );
 
-    const admitted = yield* callHarness("sendMessage", (context) => submission.status(context));
-    if (wasSettledBefore(admitted, lastEntryId)) {
-      return yield* settledEvents(conversation, admitted);
-    }
+      const admitted = yield* callHarness("sendMessage", (context) => submission.status(context));
+      if (wasSettledBefore(admitted, lastEntryId)) {
+        return yield* settledEvents(conversation, admitted);
+      }
 
-    const tracker = new TurnTracker(submission.id);
-    const cliToolUses = Stream.fromSubscription(statuses).pipe(
-      Stream.filter(({ submissionIds }) => submissionIds.includes(String(submission.id))),
-      Stream.map(({ invocationId, name, detail }) =>
-        TurnEvent.CliToolUse({ invocationId, name, detail }),
-      ),
-    );
-
-    return views.pipe(
-      Stream.mapEffect((view) =>
-        callHarness("sendMessage", (context) => submission.status(context)).pipe(
-          Effect.map((status) => {
-            const events = Stream.fromIterable(tracker.advance(view, status));
-            if (isUnsettled(view, submission.id)) {
-              return events;
-            }
-            return Stream.concat(events, failUnanswered(status));
-          }),
+      const tracker = new TurnTracker(submission.id);
+      const cliToolUses = Stream.fromSubscription(statuses).pipe(
+        Stream.filter(({ submissionIds }) => submissionIds.includes(String(submission.id))),
+        Stream.map(({ invocationId, name, detail }) =>
+          TurnEvent.CliToolUse({ invocationId, name, detail }),
         ),
-      ),
-      Stream.flatMap((events) => events),
-      Stream.merge(cliToolUses, { haltStrategy: "left" }),
-      Stream.takeUntil(TurnEvent.$is("Completed")),
-    );
-  });
+      );
+
+      return views.pipe(
+        Stream.mapEffect((view) =>
+          callHarness("sendMessage", (context) => submission.status(context)).pipe(
+            Effect.map((status) => {
+              const events = Stream.fromIterable(tracker.advance(view, status));
+              if (isUnsettled(view, submission.id)) {
+                return events;
+              }
+              return Stream.concat(events, failUnanswered(status));
+            }),
+          ),
+        ),
+        Stream.flatMap((events) => events),
+        Stream.merge(cliToolUses, { haltStrategy: "left" }),
+        Stream.takeUntil(TurnEvent.$is("Completed")),
+      );
+    },
+    (effect, sessionId) =>
+      traced("PiDurableService.startTurn", { "beansie.session_id": sessionId })(effect),
+  );
 
   const resumeTurn = Effect.fn("PiDurableService.resumeTurn")(function* (
     sessionId: string,
@@ -614,8 +787,17 @@ const makePiDurable = Effect.fnUntraced(function* (
     sendMessage,
     abortTurn,
     getSession,
+    listSessions,
+    observeSession,
   };
 });
+
+export const logReport = ({ error, ...info }: Report) =>
+  Effect.logError(
+    "pi-durable report",
+    { ...info, errorType: errorCategory(error).name },
+    errorForLog(error),
+  );
 
 const wasSettledBefore = (submission: SubmissionRecord, lastEntryId: number) => {
   const isSettled = submission.status === "done" || submission.status === "unanswered";
@@ -673,6 +855,10 @@ export class PiDurableService extends Context.Service<
     readonly getSession: (
       sessionId: string,
     ) => Effect.Effect<Option.Option<SessionInfo>, PiDurableError>;
+    readonly listSessions: () => Effect.Effect<ReadonlyArray<SessionSummary>, PiDurableError>;
+    readonly observeSession: (
+      sessionId: string,
+    ) => Effect.Effect<SessionObservation, PiDurableError, Scope.Scope>;
   }
 >()("@beansie/server/runtime/PiDurableService") {
   static readonly layerStorage = (openStorage: Effect.Effect<Storage, PiDurableError>) =>

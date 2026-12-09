@@ -11,6 +11,7 @@ import {
 } from "effect";
 
 import { AppConfig } from "../config.ts";
+import { errorForLog } from "../logging.ts";
 import { MessageRecord } from "./message-record.ts";
 
 const DAILY_FILE = /^\d{4}-\d{2}-\d{2}\.jsonl$/u;
@@ -87,9 +88,11 @@ const makeTranscripts = Effect.gen(function* () {
       }
       const decoded = yield* decodeLine(text).pipe(
         Effect.catch((error) =>
-          Effect.logWarning(`Skipping corrupt transcript line at ${file}:${index + 1}`, {
-            cause: error.message,
-          }).pipe(Effect.as(undefined)),
+          Effect.logWarning(
+            "Skipping a corrupt transcript line",
+            { file, line: index + 1 },
+            errorForLog(error),
+          ).pipe(Effect.as(undefined)),
         ),
       );
       if (decoded !== undefined) {

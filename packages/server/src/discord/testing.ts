@@ -44,6 +44,8 @@ export class FakeDiscord {
   readonly messages = new Map<string, StoredMessage>();
   readonly downloads = new Map<string, Uint8Array>();
   failNextSend: ((payload: OutboundMessage) => boolean) | undefined;
+  failNextHistoryFetch = false;
+  historyFetches = 0;
   #lastId = SnowflakeUtil.generate();
 
   nextId() {
@@ -128,6 +130,25 @@ export class FakeDiscord {
       return message === undefined ? unavailable(operation) : Effect.succeed(message);
     });
 
+  readonly #history = (channelId: string, beforeMessageId: string, limit: number) =>
+    Effect.suspend(() => {
+      this.historyFetches += 1;
+      if (this.failNextHistoryFetch) {
+        this.failNextHistoryFetch = false;
+        return new DiscordError({
+          operation: "fetchMessagesBefore",
+          reason: "request_failed",
+          message: "Discord history is briefly unreachable",
+        });
+      }
+      const history = [...this.messages.values()]
+        .filter((message) => message.channel.id === channelId)
+        .filter((message) => BigInt(message.id) < BigInt(beforeMessageId))
+        .toReversed()
+        .slice(0, limit);
+      return Effect.succeed(history);
+    });
+
   readonly #maybeFailSend = (payload: OutboundMessage) =>
     Effect.suspend(() => {
       if (this.failNextSend?.(payload) !== true) {
@@ -173,6 +194,8 @@ export class FakeDiscord {
         }),
       ),
     fetchMessage: (_channelId, messageId) => this.#message("fetchMessage", messageId),
+    fetchMessagesBefore: (channelId, beforeMessageId, limit) =>
+      this.#history(channelId, beforeMessageId, limit),
     fetchChannel: (channelId) => this.#channel("fetchChannel", channelId),
     createThread: (channelId, { name, messageId }) =>
       this.#channel("createThread", channelId).pipe(

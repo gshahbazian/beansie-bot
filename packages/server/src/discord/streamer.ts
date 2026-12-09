@@ -22,6 +22,7 @@ const REACTIONS = {
   completed: "✅",
   failed: "❌",
   forked: "🌿",
+  caughtUp: "📥",
 } as const;
 
 export type TurnOutcome = "completed" | "stopped" | "failed" | "interrupted";

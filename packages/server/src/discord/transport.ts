@@ -92,6 +92,11 @@ export class DiscordTransport extends Context.Service<
       channelId: string,
       messageId: string,
     ) => Effect.Effect<FetchedMessage, DiscordError>;
+    readonly fetchMessagesBefore: (
+      channelId: string,
+      beforeMessageId: string,
+      limit: number,
+    ) => Effect.Effect<ReadonlyArray<FetchedMessage>, DiscordError>;
     readonly fetchChannel: (channelId: string) => Effect.Effect<DiscordChannel, DiscordError>;
     readonly createThread: (
       channelId: string,

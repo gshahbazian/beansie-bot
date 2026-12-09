@@ -82,7 +82,7 @@ describe("GatewayDb", () => {
       journalMode: [{ journalMode: "wal" }],
       synchronous: [{ synchronous: 2 }],
       foreignKeys: [{ foreignKeys: 1 }],
-      migrations: [{ migrationId: 1 }, { migrationId: 2 }],
+      migrations: [{ migrationId: 1 }, { migrationId: 2 }, { migrationId: 3 }],
     });
   });
 
@@ -101,6 +101,14 @@ describe("GatewayDb", () => {
         } as const;
 
         const original = yield* db.upsertChannelSession(channelSession);
+        expect(yield* db.advanceCatchupCursor(GENERAL, "200000000000000010", () => true)).toBe(
+          true,
+        );
+        let checks = 0;
+        expect(
+          yield* db.advanceCatchupCursor(GENERAL, "200000000000000020", () => checks++ === 0),
+        ).toBe(false);
+        expect(checks).toBe(2);
         yield* db.upsertChannelSession(fork);
         const overridden = yield* db.setModelOverride(THREAD, "openai/gpt-6.2-sol");
         const rebound = yield* db.upsertChannelSession({
@@ -112,7 +120,11 @@ describe("GatewayDb", () => {
           ...fork,
           modelOverride: "openai/gpt-6.2-sol",
         });
-        expect(rebound).toEqual({ ...original, sessionId: "session-3" });
+        expect(rebound).toEqual({
+          ...original,
+          sessionId: "session-3",
+          catchupCursorMessageId: "200000000000000010",
+        });
         expect(yield* db.listChannelSessions()).toEqual([rebound, Option.getOrThrow(overridden)]);
         expect(yield* db.setModelOverride(OPS, "openai/gpt-6.2-sol")).toEqual(Option.none());
       }),

@@ -74,9 +74,25 @@ const createDiscordTurns = Effect.gen(function* () {
   `;
 });
 
+const addCatchupCursor = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`ALTER TABLE channel_sessions ADD COLUMN catchup_cursor_message_id TEXT`;
+  yield* sql`
+    UPDATE channel_sessions SET catchup_cursor_message_id = (
+      SELECT CAST(MAX(CAST(message_map.discord_message_id AS INTEGER)) AS TEXT)
+      FROM message_map
+      WHERE message_map.discord_channel_id = channel_sessions.discord_channel_id
+        AND message_map.session_id = channel_sessions.session_id
+        AND message_map.role = 'user'
+    )
+  `;
+});
+
 export const runGatewayMigrations = SqliteMigrator.run({
   loader: SqliteMigrator.fromRecord({
     "0001_create_sessions_and_messages": createSessionsAndMessages,
     "0002_create_discord_turns": createDiscordTurns,
+    "0003_add_catchup_cursor": addCatchupCursor,
   }),
 });

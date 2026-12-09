@@ -208,6 +208,19 @@ const makeTransport = Effect.fnUntraced(function* (client: Client, guildId: stri
     };
   });
 
+  const fetchMessagesBefore = Effect.fnUntraced(function* (
+    channelId: string,
+    beforeMessageId: string,
+    limit: number,
+  ) {
+    const channel = yield* findChannel("fetchMessagesBefore", channelId);
+    const messages = yield* request("fetchMessagesBefore", () =>
+      channel.messages.fetch({ before: beforeMessageId, limit, cache: false }),
+    );
+    const described = yield* describeChannel("fetchMessagesBefore", channel);
+    return messages.map((message) => ({ ...toInboundMessage(message), channel: described }));
+  });
+
   const fetchChannel = Effect.fnUntraced(function* (channelId: string) {
     const channel = yield* findChannel("fetchChannel", channelId);
     return yield* describeChannel("fetchChannel", channel);
@@ -278,6 +291,7 @@ const makeTransport = Effect.fnUntraced(function* (client: Client, guildId: stri
     sendMessage,
     editMessage,
     fetchMessage,
+    fetchMessagesBefore,
     fetchChannel,
     createThread,
     addReaction,
@@ -404,8 +418,14 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
   const whenGuildShard = (shardId: number, effect: Effect.Effect<void>) =>
     isGuildShard(shardId) ? effect : Effect.void;
 
+  const reconnected = Effect.andThen(
+    router.setConnection("connected"),
+    alerts.reconnected(transport.sendMessage),
+  );
+
   yield* listen(Events.ClientReady, () =>
     Effect.logInfo("Discord ready").pipe(
+      Effect.andThen(router.setConnection("connected")),
       Effect.andThen(
         alerts
           .connected(transport.sendMessage)
@@ -434,17 +454,22 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
   );
   yield* listen(Events.ShardReconnecting, (shardId) =>
     Effect.logWarning("Discord reconnecting").pipe(
-      Effect.andThen(whenGuildShard(shardId, alerts.reconnecting)),
+      Effect.andThen(
+        whenGuildShard(
+          shardId,
+          Effect.andThen(router.setConnection("reconnecting"), alerts.reconnecting),
+        ),
+      ),
     ),
   );
   yield* listen(Events.ShardReady, (shardId) =>
     Effect.logInfo("Discord shard ready").pipe(
-      Effect.andThen(whenGuildShard(shardId, alerts.reconnected(transport.sendMessage))),
+      Effect.andThen(whenGuildShard(shardId, reconnected)),
     ),
   );
   yield* listen(Events.ShardResume, (shardId, replayedEvents) =>
     Effect.logInfo("Discord resumed", { replayedEvents }).pipe(
-      Effect.andThen(whenGuildShard(shardId, alerts.reconnected(transport.sendMessage))),
+      Effect.andThen(whenGuildShard(shardId, reconnected)),
     ),
   );
 

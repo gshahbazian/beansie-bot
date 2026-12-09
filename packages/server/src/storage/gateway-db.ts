@@ -1,6 +1,7 @@
 import { SqliteClient } from "@effect/sql-sqlite-node";
 import {
   Context,
+  Data,
   DateTime,
   Effect,
   FileSystem,
@@ -21,6 +22,11 @@ import { MessageRecord } from "./message-record.ts";
 const DEFAULT_SEARCH_LIMIT = 20;
 const SQLITE_ERROR_CODE = 1;
 
+class StaleCursorUpdate extends Data.TaggedError("StaleCursorUpdate")<Record<never, never>> {}
+
+const CursorUpdate = Schema.Struct({ discordChannelId: DiscordId, messageId: DiscordId });
+const encodeCursorUpdate = Schema.encodeEffect(CursorUpdate);
+
 export const ChannelSession = Schema.Struct({
   discordChannelId: DiscordId,
   sessionId: Schema.NonEmptyString,
@@ -30,6 +36,7 @@ export const ChannelSession = Schema.Struct({
   kind: Schema.Literals(["channel", "fork", "fresh", "scheduled", "t3_code"]),
   modelOverride: Schema.NullOr(Schema.String),
   defaultProjectPath: Schema.NullOr(Schema.String),
+  catchupCursorMessageId: Schema.NullOr(DiscordId),
   createdAt: Schema.DateTimeUtcFromString,
 });
 
@@ -45,6 +52,8 @@ export const DiscordTurn = Schema.Struct({
 });
 
 export type DiscordTurn = typeof DiscordTurn.Type;
+
+export type NewChannelSession = Omit<ChannelSession, "catchupCursorMessageId" | "createdAt">;
 
 export type NewDiscordTurn = Pick<
   DiscordTurn,
@@ -212,6 +221,12 @@ const makeGatewayDb = Effect.gen(function* () {
     `,
   });
 
+  const findTurn = SqlSchema.findOneOption({
+    Request: DiscordId,
+    Result: DiscordTurn,
+    execute: (id) => sql`SELECT * FROM discord_turns WHERE discord_message_id = ${id}`,
+  });
+
   const findUnfinishedTurns = SqlSchema.findAll({
     Request: Schema.Void,
     Result: DiscordTurn,
@@ -242,16 +257,43 @@ const makeGatewayDb = Effect.gen(function* () {
   );
 
   const upsertChannelSession = Effect.fn("GatewayDb.upsertChannelSession")(function* (
-    session: Omit<ChannelSession, "createdAt">,
+    session: NewChannelSession,
   ) {
     const createdAt = yield* DateTime.now;
-    return yield* writeChannelSession({ ...session, createdAt });
+    return yield* writeChannelSession({ ...session, catchupCursorMessageId: null, createdAt });
   }, toDbError("upsertChannelSession"));
 
   const setModelOverride = Effect.fn("GatewayDb.setModelOverride")(
     (discordChannelId: string, modelOverride: string | null) =>
       updateModelOverride({ discordChannelId, modelOverride }),
     toDbError("setModelOverride"),
+  );
+
+  const advanceCatchupCursor = Effect.fn("GatewayDb.advanceCatchupCursor")(
+    (discordChannelId: string, messageId: string, isCurrent: () => boolean) =>
+      Effect.gen(function* () {
+        const encoded = yield* encodeCursorUpdate({ discordChannelId, messageId });
+        return yield* sql.withTransaction(
+          Effect.gen(function* () {
+            if (!isCurrent()) {
+              return false;
+            }
+            yield* sql`
+              UPDATE channel_sessions SET catchup_cursor_message_id = ${encoded.messageId}
+              WHERE discord_channel_id = ${encoded.discordChannelId}
+                AND (
+                  catchup_cursor_message_id IS NULL
+                  OR CAST(catchup_cursor_message_id AS INTEGER) < CAST(${encoded.messageId} AS INTEGER)
+                )
+            `;
+            if (!isCurrent()) {
+              return yield* new StaleCursorUpdate();
+            }
+            return true;
+          }),
+        );
+      }).pipe(Effect.catchTag("StaleCursorUpdate", () => Effect.succeed(false))),
+    toDbError("advanceCatchupCursor"),
   );
 
   const listChannelSessions = Effect.fn("GatewayDb.listChannelSessions")(
@@ -314,6 +356,11 @@ const makeGatewayDb = Effect.gen(function* () {
     yield* updateTurnCompleted({ discordMessageId, completedAt });
   }, toDbError("completeTurn"));
 
+  const hasDiscordTurn = Effect.fn("GatewayDb.hasDiscordTurn")(
+    (discordMessageId: string) => findTurn(discordMessageId).pipe(Effect.map(Option.isSome)),
+    toDbError("hasDiscordTurn"),
+  );
+
   const listUnfinishedTurns = Effect.fn("GatewayDb.listUnfinishedTurns")(
     () => findUnfinishedTurns(),
     toDbError("listUnfinishedTurns"),
@@ -329,6 +376,7 @@ const makeGatewayDb = Effect.gen(function* () {
     getChannelSession,
     upsertChannelSession,
     setModelOverride,
+    advanceCatchupCursor,
     listChannelSessions,
     recordMessage,
     getMessageByDiscordId,
@@ -337,6 +385,7 @@ const makeGatewayDb = Effect.gen(function* () {
     admitTurn,
     setTurnReply,
     completeTurn,
+    hasDiscordTurn,
     listUnfinishedTurns,
     getUnfinishedTurn,
   };
@@ -381,12 +430,17 @@ export class GatewayDb extends Context.Service<
       discordChannelId: string,
     ) => Effect.Effect<Option.Option<ChannelSession>, DbError>;
     readonly upsertChannelSession: (
-      session: Omit<ChannelSession, "createdAt">,
+      session: NewChannelSession,
     ) => Effect.Effect<ChannelSession, DbError>;
     readonly setModelOverride: (
       discordChannelId: string,
       modelOverride: string | null,
     ) => Effect.Effect<Option.Option<ChannelSession>, DbError>;
+    readonly advanceCatchupCursor: (
+      discordChannelId: string,
+      messageId: string,
+      isCurrent: () => boolean,
+    ) => Effect.Effect<boolean, DbError>;
     readonly listChannelSessions: () => Effect.Effect<ReadonlyArray<ChannelSession>, DbError>;
     readonly recordMessage: (message: MessageRecord) => Effect.Effect<void, DbError>;
     readonly getMessageByDiscordId: (
@@ -406,6 +460,7 @@ export class GatewayDb extends Context.Service<
       replyMessageId: string,
     ) => Effect.Effect<void, DbError>;
     readonly completeTurn: (discordMessageId: string) => Effect.Effect<void, DbError>;
+    readonly hasDiscordTurn: (discordMessageId: string) => Effect.Effect<boolean, DbError>;
     readonly listUnfinishedTurns: () => Effect.Effect<ReadonlyArray<DiscordTurn>, DbError>;
     readonly getUnfinishedTurn: (
       messageOrReplyId: string,

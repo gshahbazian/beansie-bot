@@ -2,6 +2,7 @@ import { Effect, FileSystem, Path } from "effect";
 import type { ImageContent } from "@earendil-works/pi-ai";
 
 import { AppConfig } from "../config.ts";
+import { errorForLog } from "../logging.ts";
 import { fitInputImage } from "../runtime/images.ts";
 import { safeFileName } from "./format.ts";
 import { DiscordTransport, RequestRejected } from "./transport.ts";
@@ -68,13 +69,58 @@ const saveAttachment = Effect.fnUntraced(function* (attachment: DiscordAttachmen
   return { notes, images };
 });
 
-export const buildUserInput = Effect.fnUntraced(function* (message: TurnMessage) {
-  const saved = yield* Effect.forEach(message.attachments, saveAttachment);
+interface SavedAttachment {
+  readonly notes: ReadonlyArray<string>;
+  readonly images: ReadonlyArray<ImageContent>;
+}
+
+const composeInput = (content: string, saved: ReadonlyArray<SavedAttachment>) => {
   const notes = saved.flatMap((attachment) => attachment.notes).join("\n");
   const images = saved.flatMap((attachment) => attachment.images);
-  const text = [message.content.trim(), notes].filter((part) => part !== "").join("\n\n");
+  const text = [content.trim(), notes].filter((part) => part !== "").join("\n\n");
   if (images.length === 0) {
     return text;
   }
   return [{ type: "text" as const, text }, ...images];
+};
+
+export const buildUserInput = Effect.fnUntraced(function* (message: TurnMessage) {
+  const saved = yield* Effect.forEach(message.attachments, saveAttachment);
+  return composeInput(message.content, saved);
+});
+
+const skipped = (reason: string): SavedAttachment => ({
+  notes: [`[attachment skipped: ${reason}]`],
+  images: [],
+});
+
+const savePassively = (attachment: DiscordAttachment, imageIndex: number) => {
+  const name = safeFileName(attachment.name);
+  if (imageIndex >= MAX_IMAGES) {
+    return Effect.succeed(skipped(`${name} is over the ${MAX_IMAGES} image limit`));
+  }
+  const limit = isImage(attachment) ? MAX_IMAGE_MEGABYTES : MAX_FILE_MEGABYTES;
+  if (attachment.size > limit * MEGABYTE) {
+    return Effect.succeed(skipped(`${name} is over ${limit} MB`));
+  }
+  return saveAttachment(attachment).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Skipping a passive Discord attachment", errorForLog(error)).pipe(
+        Effect.annotateLogs({ attachmentName: name }),
+        Effect.as(skipped(`${name} could not be saved`)),
+      ),
+    ),
+  );
+};
+
+export const buildPassiveInput = Effect.fnUntraced(function* (
+  message: TurnMessage,
+  header: string,
+) {
+  let imageCount = 0;
+  const saved = yield* Effect.forEach(message.attachments, (attachment) => {
+    const imageIndex = isImage(attachment) ? imageCount++ : -1;
+    return savePassively(attachment, imageIndex);
+  });
+  return composeInput(`${header}\n${message.content.trim()}`, saved);
 });

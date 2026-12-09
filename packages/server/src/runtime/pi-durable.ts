@@ -10,10 +10,12 @@ import {
   InboxDoc,
   LiveDoc,
   ToolResultEntry,
+  UserEntry,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import {
+  Clock,
   Context,
   Data,
   Effect,
@@ -92,6 +94,10 @@ export interface ForkSessionOptions extends AgentOptions {
 
 export interface TurnOptions {
   readonly requestId?: string;
+}
+
+export interface PassiveOptions {
+  readonly requestId: string;
 }
 
 export interface SessionMessage {
@@ -773,6 +779,91 @@ const makePiDurable = Effect.fnUntraced(function* (
     return Option.some(yield* startTurn(sessionId, "", { requestId }));
   });
 
+  const hasActiveWork = async (conversation: Conversation, context: ChordContext) => {
+    const [live, inbox] = await Promise.all([
+      harness.snapshot(LiveDoc, conversation.id, context),
+      harness.snapshot(InboxDoc, conversation.id, context),
+    ]);
+    return live?.run !== undefined || (inbox?.items.length ?? 0) > 0;
+  };
+
+  const isSessionBusy = Effect.fn("PiDurableService.isSessionBusy")(function* (sessionId: string) {
+    const conversation = yield* findConversation("isSessionBusy", sessionId);
+    if (Option.isNone(conversation)) {
+      return false;
+    }
+    return yield* callHarness("isSessionBusy", (context) =>
+      hasActiveWork(conversation.value, context),
+    );
+  });
+
+  const appendPassiveUserMessage = Effect.fn("PiDurableService.appendPassiveUserMessage")(
+    function* (sessionId: string, input: UserInput, { requestId }: PassiveOptions) {
+      const conversation = yield* requireConversation("appendPassiveUserMessage", sessionId);
+      const timestamp = yield* Clock.currentTimeMillis;
+      const entry = {
+        kind: UserEntry.kind,
+        model: [{ role: "user" as const, content: input, timestamp }],
+      };
+      const admitted = yield* callHarness("appendPassiveUserMessage", (context) =>
+        conversation.commit(async (tx) => {
+          const existing = await tx.submissionByRequest(conversation.id, requestId);
+          if (existing?.type === "write" && existing.entry !== undefined) {
+            return { entry: existing.entry };
+          }
+          const [live, inbox] = await Promise.all([
+            tx.doc(LiveDoc, conversation.id),
+            tx.doc(InboxDoc, conversation.id),
+          ]);
+          if (live.run !== undefined || inbox.items.length > 0) {
+            return undefined;
+          }
+          const id = await conversation.admit(tx, { type: "write", requestId, entry });
+          return { id };
+        }, context),
+      );
+      if (admitted === undefined) {
+        return yield* new PiDurableError({
+          operation: "appendPassiveUserMessage",
+          reason: "turn_failed",
+          message: "The session is busy",
+        });
+      }
+      if ("entry" in admitted) {
+        return String(admitted.entry);
+      }
+      const submission = yield* callHarness("appendPassiveUserMessage", (context) =>
+        harness.commit((tx) => tx.submission(admitted.id), context),
+      );
+      if (submission?.status !== "done" || submission.entry === undefined) {
+        return yield* new PiDurableError({
+          operation: "appendPassiveUserMessage",
+          reason: "turn_failed",
+          message: `The passive write was not placed (${submission?.status ?? "missing"})`,
+        });
+      }
+      return String(submission.entry);
+    },
+  );
+
+  const findPassiveSubmission = Effect.fn("PiDurableService.findPassiveSubmission")(function* (
+    sessionId: string,
+    requestId: string,
+  ) {
+    const conversation = yield* findConversation("findPassiveSubmission", sessionId);
+    if (Option.isNone(conversation)) {
+      return Option.none<string>();
+    }
+    const { id } = conversation.value;
+    const submission = yield* callHarness("findPassiveSubmission", (context) =>
+      harness.commit((tx) => tx.submissionByRequest(id, requestId), context),
+    );
+    if (submission?.type !== "write" || submission.entry === undefined) {
+      return Option.none<string>();
+    }
+    return Option.some(String(submission.entry));
+  });
+
   const sendMessage = (sessionId: string, input: UserInput) =>
     Stream.unwrap(startTurn(sessionId, input)).pipe(
       Stream.withSpan("PiDurableService.sendMessage"),
@@ -784,6 +875,9 @@ const makePiDurable = Effect.fnUntraced(function* (
     setModel,
     startTurn,
     resumeTurn,
+    appendPassiveUserMessage,
+    findPassiveSubmission,
+    isSessionBusy,
     sendMessage,
     abortTurn,
     getSession,
@@ -847,6 +941,16 @@ export class PiDurableService extends Context.Service<
       PiDurableError,
       Scope.Scope
     >;
+    readonly appendPassiveUserMessage: (
+      sessionId: string,
+      input: UserInput,
+      options: PassiveOptions,
+    ) => Effect.Effect<string, PiDurableError>;
+    readonly findPassiveSubmission: (
+      sessionId: string,
+      requestId: string,
+    ) => Effect.Effect<Option.Option<string>, PiDurableError>;
+    readonly isSessionBusy: (sessionId: string) => Effect.Effect<boolean, PiDurableError>;
     readonly sendMessage: (
       sessionId: string,
       input: UserInput,

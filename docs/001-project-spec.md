@@ -44,7 +44,7 @@ flowchart TB
         LongTerm["MEMORY.md<br/>projects.md<br/>environment.md"]
     end
 
-    subgraph Nightly["Nightly Dream Job (launchd -> POST /dream @ 03:00)"]
+    subgraph Nightly["Nightly Dream Job (in-process Effect Cron @ 03:00)"]
         Dream["Dream Consolidator<br/>(read transcripts -> update long-term -> prune short-term -> git commit -> post #dream-log)"]
     end
 
@@ -215,7 +215,7 @@ All storage paths are configurable via env/config.
 - `POST /sessions/:id/fork` - fork a session at an `entryId` via API.
 - `GET /sessions/:id/events` - SSE event stream (`hello → snapshot → deltas`) for live local observation.
 - `GET /schedules` / `POST /schedules` / `PATCH /schedules/:id` / `DELETE /schedules/:id` / `POST /schedules/:id/run` - manage and trigger per-channel scheduled jobs.
-- `POST /dream` - run the memory consolidation job on demand (also triggered by `launchd` at 03:00).
+- `GET /dream` / `PATCH /dream/schedule` / `POST /dream` - inspect or update the in-process Dream Effect cron schedule and trigger consolidation on demand.
 
 ---
 
@@ -240,7 +240,7 @@ memory/
 2. **Live short-term notes:** During chat, `beansie-bot` uses a `note_short_term` tool to record open loops and active context in `short-term.md`.
 3. **Cross-channel recall:** `beansie-bot` uses `search_history(query, channel?)` backed by SQLite FTS5 to recall older details across all channels and forked threads.
 
-### 7.3 Nightly "Dream" Pipeline (03:00 Local via `launchd` → `POST /dream`)
+### 7.3 Nightly "Dream" Pipeline (03:00 Local via In-Process Effect Cron)
 
 1. **Gather:** Query all messages and turns across every Discord channel and thread since `dream_runs.watermark_timestamp`, grouped by channel and fork tree.
 2. **Snapshot:** Ensure `memory/` has a clean git commit before edits.
@@ -365,8 +365,7 @@ beansie-bot/
 │       ├── scheduler.ts           # Durable per-channel timer loop -> launches full beansie-bot agent threads
 │       └── t3-watcher.ts          # Polls active T3 Code threads -> streams updates to bound Discord threads
 └── launchd/
-    ├── com.beansie-bot.server.plist  # User LaunchAgent for the beansie-bot HTTP server
-    └── com.beansie-bot.dream.plist   # 03:00 daily trigger -> POST http://127.0.0.1:4242/dream
+    └── com.beansie-bot.server.plist  # User LaunchAgent for the beansie-bot HTTP server
 ```
 
 ---
@@ -381,10 +380,10 @@ beansie-bot/
 - **Phase 2 - Pluggable CLI Backends + Memory & Nightly Dream Job:**
   - Add CLI backend adapters (`claude`, `codex`) alongside `pi-ai` API/OAuth providers.
   - Initialize Git-backed `memory/` folder, prompt loader, `note_short_term`, and `search_history` (FTS5).
-  - Build `dream.ts`, `POST /dream`, `/dream` slash command, `launchd` 03:00 trigger, `#dream-log` reporting, and an `#alerts` notice when a run fails or is overdue.
+  - Build `dream.ts`, in-process Effect `Cron` scheduler (`0 3 * * *` local), `GET/PATCH/POST /dream`, `/dream` slash command, `#dream-log` reporting, and an `#alerts` notice when a run fails or is overdue.
 - **Phase 3 - T3 Code 1:1 Discord Thread Integration & Per-Channel Scheduled Work:**
   - Build `t3-code.ts` and `t3-watcher.ts` binding spawned T3 Code worktree threads 1:1 to Discord threads with bi-directional replies.
   - Build `scheduler.ts`, `schedule.ts` agent tool, `/schedule` slash commands, and `/schedules` HTTP endpoints so any Discord channel can run recurring or one-shot full agent threads on a timer.
 - **Phase 4 - Direct Bash + OpenCode Browse Integration:**
   - Wire up direct `bash` execution with audit logging and attach **OpenCode Browse** (`anomalyco/browse`) as a `stdio` MCP server (with inline Discord screenshot uploads and 2FA/login handoff notifications).
-  - Add `launchd` plists (HTTP server + 03:00 dream trigger) and the outside uptime ping.
+  - Add the `launchd` plist (`com.beansie-bot.server.plist`) and the outside uptime ping.

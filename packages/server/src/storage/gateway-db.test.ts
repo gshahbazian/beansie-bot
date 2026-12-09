@@ -17,6 +17,7 @@ const channelSession = {
   parentChannelId: null,
   parentSessionId: null,
   forkEntryId: null,
+  sourceChannelId: null,
   kind: "channel",
   modelOverride: null,
   defaultProjectPath: null,
@@ -82,7 +83,7 @@ describe("GatewayDb", () => {
       journalMode: [{ journalMode: "wal" }],
       synchronous: [{ synchronous: 2 }],
       foreignKeys: [{ foreignKeys: 1 }],
-      migrations: [{ migrationId: 1 }, { migrationId: 2 }, { migrationId: 3 }],
+      migrations: [{ migrationId: 1 }, { migrationId: 2 }, { migrationId: 3 }, { migrationId: 4 }],
     });
   });
 
@@ -97,6 +98,7 @@ describe("GatewayDb", () => {
           parentChannelId: GENERAL,
           parentSessionId: "session-1",
           forkEntryId: "entry-9",
+          sourceChannelId: GENERAL,
           kind: "fork",
         } as const;
 

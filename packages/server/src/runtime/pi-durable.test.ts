@@ -21,6 +21,8 @@ import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import type { Message, TranscriptContext } from "@earendil-works/pi-ai";
 
 import { AppConfig } from "../config.ts";
+import { MemoryStore } from "../memory/store.ts";
+import { GatewayDb } from "../storage/gateway-db.ts";
 import { CliStatusBus } from "./cli-providers/status.ts";
 import { HostEnvironment } from "./host-env.ts";
 import { BackendRouter } from "./models.ts";
@@ -83,7 +85,7 @@ const setup = Effect.fnUntraced(function* (cliEnv?: Record<string, string>) {
 
   const router = cliEnv === undefined ? BackendRouter.layerModels(models) : BackendRouter.layer;
   const layer = PiDurableService.layer.pipe(
-    Layer.provide(router),
+    Layer.provide(Layer.mergeAll(router, GatewayDb.layer, MemoryStore.layer)),
     Layer.provide(CliStatusBus.layer),
     Layer.provide(HostEnvironment.layerFrom(baseDir)),
     Layer.provide(AppConfig.layerFrom(baseDir, "config.yaml")),

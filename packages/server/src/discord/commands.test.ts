@@ -1,6 +1,9 @@
-import { Effect, Fiber } from "effect";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
+import { Effect, Fiber, Option } from "effect";
 import { describe, expect, it } from "vitest";
+import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 
+import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
 import {
   echoPrompts,
@@ -148,6 +151,106 @@ describe("DiscordCommands", () => {
         expect(yield* GatewayDb.use((db) => db.listUnfinishedTurns())).toEqual([]);
         expect(yield* runCommand(general, "status")).toContain("idle");
         expect(yield* runCommand(general, "stop")).toBe("Nothing is running here.");
+      }).pipe(Effect.provide(layer));
+    });
+
+    await runScoped(program);
+  }, 20_000);
+
+  it("summarizes a sibling fork back into its source thread, unless it is busy or was reset", async () => {
+    const program = Effect.gen(function* () {
+      const { discord, faux, layer } = yield* setupDiscord();
+      const general = discord.addChannel("general");
+      const prompts: Array<string> = [];
+      const summarize: FauxResponseFactory = ({ messages }) => {
+        const prompt = messages.find(({ role }) => role === "user");
+        prompts.push(typeof prompt?.content === "string" ? prompt.content : "");
+        return fauxAssistantMessage("We picked plan B.");
+      };
+      faux.setResponses([
+        echoPrompts,
+        echoPrompts,
+        echoPrompts,
+        longAnswer(20_000),
+        summarize,
+        summarize,
+        summarize,
+      ]);
+
+      yield* Effect.gen(function* () {
+        yield* recoverTurns;
+        const first = discord.post(general, "one");
+        yield* handle(first);
+        expect(yield* runCommand(general, "summarize")).toBe(
+          "/summarize only runs inside forked threads.",
+        );
+
+        yield* runCommand(general, "fork", { message_id: first.id, prompt: "from here" });
+        const source = discord.channels.get(first.id);
+        if (source === undefined) {
+          return yield* Effect.die("The fork did not start from the target message");
+        }
+        yield* runCommand(source, "fork", { name: "sibling" });
+        const sibling = [...discord.channels.values()].find(({ name }) => name === "sibling");
+        if (sibling === undefined) {
+          return yield* Effect.die("The sibling fork was not created");
+        }
+        const sourceBinding = yield* getBinding(source);
+        expect(yield* getBinding(sibling)).toMatchObject({
+          parentChannelId: general.id,
+          sourceChannelId: source.id,
+          parentSessionId: sourceBinding?.sessionId,
+        });
+        yield* handle(discord.post(sibling, "explore"));
+
+        const busy = discord.post(source, "busy");
+        const turn = yield* Effect.forkChild(handle(busy));
+        yield* waitUntil(() => discord.replyTo(busy) !== undefined);
+        expect(yield* runCommand(sibling, "summarize")).toBe(
+          `<#${source.id}> is busy right now. Try /summarize again once it finishes.`,
+        );
+        yield* runCommand(source, "stop");
+        yield* Fiber.join(turn);
+
+        discord.failNextSend = ({ content }) => content.includes("Summary from");
+        expect(yield* runCommand(sibling, "summarize")).toContain("❌");
+        expect(prompts).toHaveLength(1);
+        expect(prompts[0]).toMatch(
+          /^<conversation_history>\n<user>\nexplore\n<\/user>\n<assistant>\n/u,
+        );
+        expect(prompts[0]?.match(/<user>/gu)).toHaveLength(1);
+
+        expect(yield* runCommand(sibling, "summarize")).toBe(`Summary posted to <#${source.id}>.`);
+        expect(prompts).toHaveLength(1);
+        const posted = discord.botMessages(source).at(-1);
+        expect(posted?.content).toBe(`🌿 **Summary from <#${sibling.id}>**\n\nWe picked plan B.`);
+        const record = Option.getOrThrow(
+          yield* GatewayDb.use((db) => db.getMessageByDiscordId(posted?.id ?? "")),
+        );
+        const parent = yield* PiDurableService.use((pi) =>
+          pi.getSession(sourceBinding?.sessionId ?? ""),
+        );
+        const summaryEntry = Option.getOrThrow(parent).messages.at(-1);
+        expect(record).toMatchObject({
+          discordChannelId: source.id,
+          sessionId: sourceBinding?.sessionId,
+          entryId: summaryEntry?.entryId,
+          role: "user",
+        });
+        expect(summaryEntry?.message).toMatchObject({
+          role: "user",
+          content: `[Summary from forked thread <#${sibling.id}>]: We picked plan B.`,
+        });
+
+        expect(yield* runCommand(sibling, "summarize")).toBe(
+          `This fork has already been summarized to <#${source.id}>.`,
+        );
+        expect(prompts).toHaveLength(1);
+
+        yield* runCommand(source, "new");
+        expect(yield* runCommand(sibling, "summarize")).toBe(
+          `<#${source.id}> has started a new conversation since this fork, so the summary was not delivered.`,
+        );
       }).pipe(Effect.provide(layer));
     });
 

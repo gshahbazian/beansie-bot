@@ -89,10 +89,29 @@ const addCatchupCursor = Effect.gen(function* () {
   `;
 });
 
+const addSourceChannelId = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`ALTER TABLE channel_sessions ADD COLUMN source_channel_id TEXT`;
+  yield* sql`
+    UPDATE channel_sessions SET source_channel_id = COALESCE(
+      (
+        SELECT message_map.discord_channel_id FROM message_map
+        WHERE message_map.session_id = channel_sessions.parent_session_id
+          AND message_map.entry_id = channel_sessions.fork_entry_id
+        LIMIT 1
+      ),
+      channel_sessions.parent_channel_id
+    )
+    WHERE kind = 'fork'
+  `;
+});
+
 export const runGatewayMigrations = SqliteMigrator.run({
   loader: SqliteMigrator.fromRecord({
     "0001_create_sessions_and_messages": createSessionsAndMessages,
     "0002_create_discord_turns": createDiscordTurns,
     "0003_add_catchup_cursor": addCatchupCursor,
+    "0004_add_source_channel_id": addSourceChannelId,
   }),
 });

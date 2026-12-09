@@ -10,6 +10,7 @@ import { DiscordService } from "./discord/client.ts";
 import { echoPrompts, runScoped, waitUntil } from "./discord/testing.ts";
 import { SessionsSseRouteLayer } from "./http-sse.ts";
 import { BeansieApiLayer, LoopbackGuardLayer } from "./http.ts";
+import { MemoryStore } from "./memory/store.ts";
 import { CliStatusBus } from "./runtime/cli-providers/status.ts";
 import { HostEnvironment } from "./runtime/host-env.ts";
 import { BackendRouter } from "./runtime/models.ts";
@@ -122,8 +123,10 @@ const setupHttp = Effect.fnUntraced(function* () {
   ).pipe(Layer.provide(PiDurableService.layer));
 
   const services = yield* Layer.build(
-    Layer.mergeAll(CountedPiDurable, FaultyGatewayDb, FakeDiscordService).pipe(
-      Layer.provideMerge(BackendRouter.layerModels(models)),
+    Layer.mergeAll(CountedPiDurable, FakeDiscordService).pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(FaultyGatewayDb, MemoryStore.layer, BackendRouter.layerModels(models)),
+      ),
       Layer.provide(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layerFrom(baseDir))),
       Layer.provide(AppConfig.layerFrom(baseDir, "config.yaml")),
       Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord({}))),
@@ -273,6 +276,7 @@ describe("beansie-bot HTTP API", () => {
         parentChannelId: null,
         parentSessionId: null,
         forkEntryId: null,
+        sourceChannelId: null,
         kind: "channel",
         modelOverride: "faux/large",
         defaultProjectPath: null,

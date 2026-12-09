@@ -9,6 +9,7 @@ import { DiscordService } from "./discord/client.ts";
 import { SessionsSseRouteLayer } from "./http-sse.ts";
 import { BeansieApiLayer, LoopbackGuardLayer } from "./http.ts";
 import { LogFilesLive } from "./logging.ts";
+import { MemoryStore } from "./memory/store.ts";
 import { CliStatusBus } from "./runtime/cli-providers/status.ts";
 import { HostEnvironment } from "./runtime/host-env.ts";
 import { BackendRouter } from "./runtime/models.ts";
@@ -27,7 +28,7 @@ const NodeServerLive = Layer.unwrap(
 const StorageLive = Layer.mergeAll(GatewayDb.layer, Transcripts.layer);
 
 const RuntimeLive = PiDurableService.layer.pipe(
-  Layer.provideMerge(BackendRouter.layer),
+  Layer.provideMerge(Layer.mergeAll(BackendRouter.layer, MemoryStore.layer, StorageLive)),
   Layer.provideMerge(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layer)),
 );
 
@@ -35,7 +36,7 @@ const ObservabilityLive = TelemetryLayer.pipe(Layer.provideMerge(LogFilesLive));
 
 const DiscordLive = DiscordService.layer.pipe(
   Layer.provideMerge(AlertsService.layer),
-  Layer.provideMerge(Layer.mergeAll(StorageLive, RuntimeLive)),
+  Layer.provideMerge(RuntimeLive),
 );
 
 const HttpLive = HttpRouter.serve(

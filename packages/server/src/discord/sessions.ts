@@ -115,6 +115,7 @@ const makeChannelSessions = Effect.gen(function* () {
       parentChannelId: channel.parent?.id ?? null,
       parentSessionId: null,
       forkEntryId: null,
+      sourceChannelId: null,
       kind: channel.type === ChannelType.GuildText ? "channel" : "fresh",
     });
 
@@ -136,6 +137,7 @@ const makeChannelSessions = Effect.gen(function* () {
       parentChannelId: channel.parent?.id ?? null,
       parentSessionId: source.sessionId,
       forkEntryId: source.entryId,
+      sourceChannelId: source.discordChannelId,
       kind: "fork",
     });
 

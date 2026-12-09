@@ -54,6 +54,7 @@ import type {
 import type { Scope } from "effect";
 
 import { AppConfig } from "../config.ts";
+import { memoryExtension } from "../memory/extension.ts";
 import { errorForLog } from "../logging.ts";
 import { errorCategory, traced } from "../telemetry.ts";
 import { cliExtension } from "./cli-extension.ts";
@@ -73,6 +74,7 @@ export class PiDurableError extends Schema.TaggedError<PiDurableError>()("PiDura
     "entry_not_found",
     "turn_aborted",
     "turn_failed",
+    "session_busy",
     "harness_closed",
     "harness_failed",
   ]),
@@ -432,6 +434,7 @@ const makePiDurable = Effect.fnUntraced(function* (
   const registry = createRegistry();
   registry.install(createCodingTools());
   registry.install(yield* cliExtension);
+  registry.install(yield* memoryExtension);
 
   const onReport = (report: Report) => {
     runFork(logReport(report));
@@ -825,7 +828,7 @@ const makePiDurable = Effect.fnUntraced(function* (
       if (admitted === undefined) {
         return yield* new PiDurableError({
           operation: "appendPassiveUserMessage",
-          reason: "turn_failed",
+          reason: "session_busy",
           message: "The session is busy",
         });
       }
@@ -845,6 +848,69 @@ const makePiDurable = Effect.fnUntraced(function* (
       return String(submission.entry);
     },
   );
+
+  const getEntryText = Effect.fn("PiDurableService.getEntryText")(function* (
+    sessionId: string,
+    entryId: string,
+  ) {
+    const conversation = yield* findConversation("getEntryText", sessionId);
+    const id = parseId<EntryId>(entryId);
+    if (Option.isNone(conversation) || id === undefined) {
+      return Option.none<string>();
+    }
+    const page = yield* callHarness("getEntryText", (context) =>
+      conversation.value.entries({ minEntryId: id, maxEntryId: id }, 1, undefined, context),
+    );
+    const entry = page.items[0];
+    if (entry === undefined) {
+      return Option.none<string>();
+    }
+    const text = toCommittedEntry(entry)
+      .messages.map((message) =>
+        typeof message.content === "string"
+          ? message.content
+          : message.content
+              .filter((part) => part.type === "text")
+              .map((part) => part.text)
+              .join("\n"),
+      )
+      .filter((part) => part !== "")
+      .join("\n");
+    return text === "" ? Option.none<string>() : Option.some(text);
+  });
+
+  const getBranchEntries = Effect.fn("PiDurableService.getBranchEntries")(function* (
+    sessionId: string,
+    afterEntryId: string,
+  ) {
+    const conversation = yield* requireConversation("getBranchEntries", sessionId);
+    const after = parseId<EntryId>(afterEntryId);
+    if (after === undefined) {
+      return yield* new PiDurableError({
+        operation: "getBranchEntries",
+        reason: "entry_not_found",
+        message: `Invalid entry "${afterEntryId}"`,
+      });
+    }
+    const entries = yield* callHarness("getBranchEntries", async (context) => {
+      const found: Array<EntryRecord> = [];
+      let cursor: Cursor | undefined;
+      do {
+        const page = await conversation.entries(
+          { minEntryId: after, order: "ascending" },
+          SCAN_PAGE_SIZE,
+          cursor,
+          context,
+        );
+        found.push(...page.items);
+        cursor = page.next;
+      } while (cursor !== undefined);
+      return found;
+    });
+    return entries
+      .filter((entry) => entry.id > after && (UserEntry.is(entry) || AssistantEntry.is(entry)))
+      .map(toCommittedEntry);
+  });
 
   const findPassiveSubmission = Effect.fn("PiDurableService.findPassiveSubmission")(function* (
     sessionId: string,
@@ -877,6 +943,8 @@ const makePiDurable = Effect.fnUntraced(function* (
     resumeTurn,
     appendPassiveUserMessage,
     findPassiveSubmission,
+    getEntryText,
+    getBranchEntries,
     isSessionBusy,
     sendMessage,
     abortTurn,
@@ -950,6 +1018,14 @@ export class PiDurableService extends Context.Service<
       sessionId: string,
       requestId: string,
     ) => Effect.Effect<Option.Option<string>, PiDurableError>;
+    readonly getEntryText: (
+      sessionId: string,
+      entryId: string,
+    ) => Effect.Effect<Option.Option<string>, PiDurableError>;
+    readonly getBranchEntries: (
+      sessionId: string,
+      afterEntryId: string,
+    ) => Effect.Effect<ReadonlyArray<CommittedEntry>, PiDurableError>;
     readonly isSessionBusy: (sessionId: string) => Effect.Effect<boolean, PiDurableError>;
     readonly sendMessage: (
       sessionId: string,

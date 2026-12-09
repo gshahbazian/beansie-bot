@@ -5,6 +5,7 @@ import { ChannelType, MessageType, SnowflakeUtil } from "discord.js";
 import { ConfigProvider, Effect, FileSystem, Layer, Logger, Option, Schedule } from "effect";
 
 import { AppConfig } from "../config.ts";
+import { MemoryStore } from "../memory/store.ts";
 import { CliStatusBus } from "../runtime/cli-providers/status.ts";
 import { HostEnvironment } from "../runtime/host-env.ts";
 import { BackendRouter } from "../runtime/models.ts";
@@ -254,7 +255,7 @@ models:
     Layer.provideMerge(ChannelSessions.layer),
     Layer.provideMerge(discord.layer),
     Layer.provideMerge(PiDurableService.layer),
-    Layer.provideMerge(Layer.mergeAll(GatewayDb.layer, Transcripts.layer)),
+    Layer.provideMerge(Layer.mergeAll(GatewayDb.layer, Transcripts.layer, MemoryStore.layer)),
     Layer.provideMerge(BackendRouter.layerModels(models)),
     Layer.provideMerge(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layerFrom(baseDir))),
     Layer.provide(AppConfig.layerFrom(baseDir, "config.yaml")),

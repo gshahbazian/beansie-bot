@@ -204,6 +204,7 @@ const piDurableErrors = {
   entry_not_found: (message: string) => new NotFound({ message }),
   turn_aborted: (message: string) => new TurnAborted({ message }),
   turn_failed: (message: string) => new TurnFailed({ message }),
+  session_busy: (message: string) => new TurnAborted({ message }),
   harness_closed: () => new ServerError({ message: "The session runtime is shutting down" }),
   harness_failed: () => new ServerError({ message: "The session runtime failed" }),
 } satisfies Record<PiDurableError["reason"], (message: string) => HttpError>;

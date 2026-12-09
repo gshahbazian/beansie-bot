@@ -7,7 +7,7 @@ import {
   LiveDoc,
 } from "@earendil-works/pi-durable";
 import { Effect, Schema } from "effect";
-import type { Api, Message, Model, Models, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { Message } from "@earendil-works/pi-ai";
 
 import {
   authorizeCliRequest,
@@ -15,6 +15,7 @@ import {
   isCliModel,
   renderHistory,
 } from "./cli-providers/shared.ts";
+import { completeText } from "./complete-text.ts";
 import { BackendRouter } from "./models.ts";
 
 const SUMMARY_SYSTEM_PROMPT =
@@ -27,32 +28,6 @@ const SUMMARY_INSTRUCTIONS = [
 ].join(" ");
 
 const MAX_TOOL_RESULT_CHARS = 2000;
-
-const summarize = async (
-  models: Models,
-  model: Model<Api>,
-  prompt: string,
-  signal: AbortSignal | undefined,
-) => {
-  const options: SimpleStreamOptions = { cacheRetention: "none" };
-  if (signal !== undefined) {
-    options.signal = signal;
-  }
-  const message = await models.completeSimple(
-    model,
-    {
-      systemPrompt: SUMMARY_SYSTEM_PROMPT,
-      messages: [{ role: "user", content: prompt, timestamp: Date.now() }],
-    },
-    options,
-  );
-  signal?.throwIfAborted();
-  if (message.stopReason !== "stop" || message.content.some((block) => block.type === "toolCall")) {
-    return "";
-  }
-  const text = message.content.map((block) => (block.type === "text" ? block.text : ""));
-  return text.join("\n").trim();
-};
 
 const summaryPrompt = (messages: ReadonlyArray<Message>, instructions: string | undefined) => {
   const sections = [renderHistory(messages, MAX_TOOL_RESULT_CHARS), SUMMARY_INSTRUCTIONS];
@@ -113,7 +88,8 @@ export const cliExtension = Effect.gen(function* () {
       const candidates = currentIsNative ? [current, ...configured] : configured;
       const prompt = summaryPrompt(messages, instructions);
       for (const model of new Set(candidates)) {
-        const summary = await summarize(api.models, model, prompt, context.abortSignal);
+        const request = { systemPrompt: SUMMARY_SYSTEM_PROMPT, prompt };
+        const summary = await completeText(api.models, model, request, context.abortSignal);
         if (summary !== "") {
           return { kind: "summary", summary };
         }

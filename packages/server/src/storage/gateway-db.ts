@@ -33,6 +33,7 @@ export const ChannelSession = Schema.Struct({
   parentChannelId: Schema.NullOr(DiscordId),
   parentSessionId: Schema.NullOr(Schema.String),
   forkEntryId: Schema.NullOr(Schema.String),
+  sourceChannelId: Schema.NullOr(DiscordId),
   kind: Schema.Literals(["channel", "fork", "fresh", "scheduled", "t3_code"]),
   modelOverride: Schema.NullOr(Schema.String),
   defaultProjectPath: Schema.NullOr(Schema.String),
@@ -115,6 +116,7 @@ const makeGatewayDb = Effect.gen(function* () {
         parent_channel_id = excluded.parent_channel_id,
         parent_session_id = excluded.parent_session_id,
         fork_entry_id = excluded.fork_entry_id,
+        source_channel_id = excluded.source_channel_id,
         kind = excluded.kind,
         model_override = excluded.model_override,
         default_project_path = excluded.default_project_path
@@ -159,6 +161,15 @@ const makeGatewayDb = Effect.gen(function* () {
     Request: DiscordId,
     Result: MessageRecord,
     execute: (id) => sql`SELECT * FROM message_map WHERE discord_message_id = ${id}`,
+  });
+
+  const countEntryMessages = SqlSchema.findOne({
+    Request: Schema.Struct({ sessionId: Schema.NonEmptyString, entryId: Schema.NonEmptyString }),
+    Result: Schema.Struct({ count: Schema.Number }),
+    execute: ({ sessionId, entryId }) => sql`
+      SELECT COUNT(*) AS count FROM message_map
+      WHERE session_id = ${sessionId} AND entry_id = ${entryId}
+    `,
   });
 
   const findRecentMessages = SqlSchema.findAll({
@@ -311,6 +322,12 @@ const makeGatewayDb = Effect.gen(function* () {
     toDbError("getMessageByDiscordId"),
   );
 
+  const countMessagesForEntry = Effect.fn("GatewayDb.countMessagesForEntry")(
+    (sessionId: string, entryId: string) =>
+      countEntryMessages({ sessionId, entryId }).pipe(Effect.map(({ count }) => count)),
+    toDbError("countMessagesForEntry"),
+  );
+
   const getRecentMessages = Effect.fn("GatewayDb.getRecentMessages")(
     (discordChannelId: string, limit: number) => findRecentMessages({ discordChannelId, limit }),
     toDbError("getRecentMessages"),
@@ -380,6 +397,7 @@ const makeGatewayDb = Effect.gen(function* () {
     listChannelSessions,
     recordMessage,
     getMessageByDiscordId,
+    countMessagesForEntry,
     getRecentMessages,
     searchHistory,
     admitTurn,
@@ -446,6 +464,10 @@ export class GatewayDb extends Context.Service<
     readonly getMessageByDiscordId: (
       discordMessageId: string,
     ) => Effect.Effect<Option.Option<MessageRecord>, DbError>;
+    readonly countMessagesForEntry: (
+      sessionId: string,
+      entryId: string,
+    ) => Effect.Effect<number, DbError>;
     readonly getRecentMessages: (
       discordChannelId: string,
       limit: number,

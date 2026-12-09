@@ -5,6 +5,7 @@ import type { SlashCommandStringOption } from "discord.js";
 import { AppConfig } from "../config.ts";
 import { DiscordId } from "../discord-id.ts";
 import { errorForLog } from "../logging.ts";
+import { getPrompt } from "../prompts.ts";
 import { renderHistory } from "../runtime/cli-providers/shared.ts";
 import { completeText } from "../runtime/complete-text.ts";
 import { HostEnvironment } from "../runtime/host-env.ts";
@@ -38,11 +39,8 @@ const UNAUTHORIZED = "Not authorized.";
 const MAX_TOOL_RESULT_CHARS = 2000;
 const NOT_A_FORK = "/summarize only runs inside forked threads.";
 
-const SUMMARIZE_SYSTEM_PROMPT =
-  "You summarize a side conversation so its conclusions can be brought back to the conversation it branched from. Do not continue the conversation or answer anything in it. Output only the summary.";
-
-const SUMMARIZE_INSTRUCTIONS =
-  "Summarize the side conversation above in a few short paragraphs or bullets: what was explored, what was decided or concluded, and any open questions, next steps, or exact names, paths, and commands worth keeping.";
+const SUMMARIZE_SYSTEM_PROMPT = getPrompt("summarize/system");
+const SUMMARIZE_INSTRUCTIONS = getPrompt("summarize/instructions");
 
 const MAX_SUMMARIZE_CHARS = 80_000;
 const PUBLIC_COMMANDS = new Set(["new", "model"]);

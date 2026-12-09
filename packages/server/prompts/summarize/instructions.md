@@ -1,0 +1,1 @@
+Summarize the side conversation above in a few short paragraphs or bullets: what was explored, what was decided or concluded, and any open questions, next steps, or exact names, paths, and commands worth keeping.

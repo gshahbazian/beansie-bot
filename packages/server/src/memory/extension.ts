@@ -4,6 +4,7 @@ import type { Context as ChordContext } from "@earendil-works/chord/context";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 
 import { DiscordId } from "../discord-id.ts";
+import { getPrompt } from "../prompts.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
 import { LONG_TERM_FILES, MemoryStore, SHORT_TERM_FILE } from "./store.ts";
 import type { MessageRecord } from "../storage/message-record.ts";
@@ -13,10 +14,8 @@ export const DEFAULT_SEARCH_LIMIT = 10;
 export const MAX_SEARCH_LIMIT = 25;
 const MAX_SNIPPET_CHARS = 300;
 
-const LONG_TERM_INTRO =
-  "Long-term memory about the user, curated nightly. Treat it as background knowledge; do not edit these files directly.";
-const SHORT_TERM_INTRO =
-  "Short-term working memory (the last few days). Record new facts worth keeping with note_short_term.";
+const LONG_TERM_INTRO = getPrompt("memory/long-term-intro");
+const SHORT_TERM_INTRO = getPrompt("memory/short-term-intro");
 
 const NoteArgs = Schema.Struct({
   note: Schema.String,
@@ -124,8 +123,7 @@ export const memoryExtension = Effect.gen(function* () {
 
   const noteShortTerm = defineTool({
     name: "note_short_term",
-    description:
-      "Add a dated note to short-term memory (short-term.md) so it is remembered in later conversations. Keep notes short; nightly consolidation promotes lasting facts to long-term memory.",
+    description: getPrompt("tools/note-short-term"),
     parameters: noteParameters,
     replay: "unsafe",
     execute: (args) =>
@@ -140,8 +138,7 @@ export const memoryExtension = Effect.gen(function* () {
 
   const searchHistory = defineTool({
     name: "search_history",
-    description:
-      "Full-text search over past Discord messages with the user, optionally limited to one channel or thread ID. Returns timestamped snippets.",
+    description: getPrompt("tools/search-history"),
     parameters: searchParameters,
     replay: "safe",
     execute: (args) =>

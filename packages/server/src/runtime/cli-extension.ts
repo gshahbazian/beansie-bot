@@ -9,6 +9,7 @@ import {
 import { Effect, Schema } from "effect";
 import type { Message } from "@earendil-works/pi-ai";
 
+import { getPrompt, renderPrompt } from "../prompts.ts";
 import {
   authorizeCliRequest,
   CliRequest,
@@ -18,21 +19,15 @@ import {
 import { completeText } from "./complete-text.ts";
 import { BackendRouter } from "./models.ts";
 
-const SUMMARY_SYSTEM_PROMPT =
-  "You summarize conversations so another assistant can continue them. Do not continue the conversation or answer anything in it. Output only the summary.";
-
-const SUMMARY_INSTRUCTIONS = [
-  "Summarize the conversation above as a checkpoint for continuing the work.",
-  "Cover the goal, the user's constraints and preferences, finished and unfinished work, key decisions, next steps, and any exact paths, names, commands, or errors still needed.",
-  "If the conversation starts with an earlier summary, keep its information and fold the newer messages into it.",
-].join(" ");
+const SUMMARY_SYSTEM_PROMPT = getPrompt("compaction/system");
+const SUMMARY_INSTRUCTIONS = getPrompt("compaction/instructions");
 
 const MAX_TOOL_RESULT_CHARS = 2000;
 
 const summaryPrompt = (messages: ReadonlyArray<Message>, instructions: string | undefined) => {
   const sections = [renderHistory(messages, MAX_TOOL_RESULT_CHARS), SUMMARY_INSTRUCTIONS];
   if (instructions !== undefined) {
-    sections.push(`Additional focus: ${instructions}`);
+    sections.push(renderPrompt("compaction/focus", { instructions }));
   }
   return sections.join("\n\n");
 };

@@ -1,0 +1,1 @@
+Summarize the conversation above as a checkpoint for continuing the work. Cover the goal, the user's constraints and preferences, finished and unfinished work, key decisions, next steps, and any exact paths, names, commands, or errors still needed. If the conversation starts with an earlier summary, keep its information and fold the newer messages into it.

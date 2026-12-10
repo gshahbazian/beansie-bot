@@ -1,44 +1,47 @@
 # `beansie-bot` - T3 Code Delegation & Per-Channel Scheduled Work (Phase 3 Blueprint)
 
-> Companion to [001-project-spec.md](./001-project-spec.md) (superseding §8.2's `t3_threads` table and `T3WatcherService` with fire-and-forget delegation).  
-> Verified against `/Users/gabe/.local/bin/t3`, `effect@4.2.1` (`Cron`, `Schedule`, `effect/process`, `effect/http-api`), `discord.js@14.28.1`, and landed Phase 1 + Phase 2A/2B code on `main` (`8f7439e`).  
-> Structured into **Phase 3A (Fire-and-Forget T3 Code Delegation)** and **Phase 3B (Per-Channel Scheduled Work)** so each part can land and be verified independently.
+> Companion to [001-project-spec.md](./001-project-spec.md) (superseding §8.2's `t3_threads` table and `T3WatcherService` with fire-and-forget delegation via T3 Code's Streamable HTTP MCP server).  
+> Verified against `@modelcontextprotocol/sdk@1.32.2` (`Client`, `StreamableHTTPClientTransport`), T3 Code's MCP tool schemas (`t3_project_list`, `t3_thread_launch`, `t3_thread_send`, `t3_thread_read`, `t3_thread_interrupt`), `effect@4.2.1`, `discord.js@14.28.1`, and landed Phase 1 + Phase 2A/2B code on `main` (`8f7439e`).  
+> Structured into **Phase 3A (Fire-and-Forget T3 Code Delegation via MCP)** and **Phase 3B (Per-Channel Scheduled Work)** so each part can land and be verified independently.
 
 ---
 
-## 1. Phase 3A - Fire-and-Forget T3 Code Delegation (`packages/server/src/t3/`)
+## 1. Phase 3A - Fire-and-Forget T3 Code Delegation via MCP (`packages/server/src/t3/`)
 
-T3 Code threads are **fire-and-forget** from `beansie-bot`: beansie launches a T3 thread via the local `t3` CLI and replies in Discord with the clickable T3 Code link, branch, and thread ID. Ongoing monitoring, steering, and replies happen directly in the T3 Code app (with on-demand `t3_show` / `t3_send` / `t3_list` tools if you ask beansie to check in). No `t3_threads` table, no background polling watcher, and no Discord thread binding are needed.
+T3 Code threads are **fire-and-forget** from `beansie-bot`: beansie discovers registered T3 Code projects and launches threads through **T3 Code's native Streamable HTTP MCP server**, replying in Discord with the clickable T3 Code link and thread ID. Ongoing monitoring, steering, and replies happen directly in the T3 Code app (with on-demand `t3_show`, `t3_send`, and `t3_stop` tools if you ask beansie to check in or interrupt). No `t3_threads` table, no background polling watcher, and no Discord thread binding are needed.
+
+### Config (`config.ts` & `config.example.yaml`)
+
+Add an optional `t3` section to `AppConfig`:
+
+- `t3.mcpUrl: Schema.optional(Schema.NonEmptyString)` (env override: `T3_MCP_URL`, from T3 Code's `Cmd+K -> Use T3 Code in another app (MCP)`).
+- `t3.mcpToken: Schema.optional(Schema.RedactedFromValue(Schema.NonEmptyString))` (env override: `T3_MCP_TOKEN`, sent as `Authorization: Bearer <token>` when set).
+- When `t3.mcpUrl` is unset, `T3CodeService` runs cleanly in disabled mode (zero network calls; tool calls and `/t3` return a clear message explaining `T3_MCP_URL` is not configured).
 
 ### `T3CodeService` (`packages/server/src/t3/client.ts`)
 
-Wraps the local `t3` CLI (`T3_CLI_PATH`, defaulting to `join(homedir(), ".local", "bin", "t3")` so `~` is expanded before `ChildProcess.make`) via `effect/process` (`30 seconds` timeout per command, typed `T3CodeError` with `reason: "binary_not_found" | "command_failed" | "invalid_output" | "timeout"`):
+Uses `@modelcontextprotocol/sdk/client/index.js` (`Client`) + `@modelcontextprotocol/sdk/client/streamableHttp.js` (`StreamableHTTPClientTransport`) with `30 seconds` timeout per tool call and typed `T3CodeError` (`reason: "disabled" | "connection_failed" | "tool_failed" | "invalid_output" | "timeout"`):
 
-- **Error mapping:** Map `ENOENT` and exit code `127` to `binary_not_found`. Include a hint in `command_failed` when the T3 Code server is not running. Treat a `start` timeout as an unknown outcome (never auto-retry a timed-out launch).
-- **Stdin prompt passing & flag validation:** Always pass prompts via stdin using `-` (`t3 thread start ... <project> -`, `t3 thread send ... <threadId> -`) so long prompts or messages starting with `-` never hit shell limits or flag parsing. Validate paired flags before spawning (`branch` requires `worktree`; `provider` and `model` must be passed together).
-- **Verified subcommands & schemas** (decoding stdout with `effect/schema`, tolerating extra fields and `Schema.NullOr(Schema.String)` for nullable fields):
-  - `start(options: { project, message, title?, worktree?, branch?, provider?, model? })`:
-    - Runs `t3 thread start --json [--title ...] [--worktree ...] [--branch ...] [--provider ... --model ...] <project> -`.
-    - Verified CLI output is `{ threadId, projectId, runId }` (it does **not** return `title`, `link`, or `branch`). Decode that receipt first, then enrich via `show(threadId, 0)` (`t3 thread show --json --messages 0 <threadId>`) to retrieve `title`, `link`, `branch`, and `worktreePath`. If enrichment fails, still return the accepted `{ threadId, projectId }` without failing the launch.
-  - `send(threadId, message)`:
-    - Runs `t3 thread send --json <threadId> -`. Succeeds on exit code 0 (returning `void`).
-  - `show(threadId, messages = 10)`:
-    - Runs `t3 thread show --json --messages <n> <threadId>`.
-    - Decodes `{ thread: { threadId, title, link, status, latestRunId, activeRunId, branch, worktreePath, pendingRequestCount, updatedAt }, messages: ReadonlyArray<{ role, runId, text }>, error?: string | null }` (surfacing `error` if present).
-  - `list(project, limit = 15)`:
-    - Runs `t3 thread list --json --project <project>`, decodes the top-level JSON array, and slices to the newest `limit` summaries (`threadId`, `title`, `link`, `status`, `updatedAt`) so large projects stay within Discord and context limits.
+- **Lazy connect & reconnect on restart:** Connects on first tool call under a `Semaphore.make(1)` connection lock (sending `Authorization: Bearer <token>` when `mcpToken` is set) and closes cleanly via `Effect.acquireRelease` on shutdown. If T3 Code restarts and invalidates an existing MCP session, closes the stale client and reconnects once on read/idempotent calls (using `clientRequestId` on `t3_thread_launch` so retries never duplicate threads; treats a launch timeout as unknown outcome).
+- **Verified T3 Code MCP tools wrapped** (decoding `CallToolResult` JSON payloads with `effect/schema`, checking `result.isError`):
+  - `listProjects(options?: { limit?: number, cursor?: number })` -> calls `t3_project_list` -> returns registered T3 Code projects (`projectId`, `name`/`title`, `workspaceRoot`/`path`) so beansie can pick the exact `projectId` without guessing paths.
+  - `launchThread(options: { projectId?, scratch?, title, message?, worktree?, branch?, modelSelection?, clientRequestId? })` -> calls `t3_thread_launch` (mapping `worktree` to `workspaceStrategy: { type: "worktree", baseRef: worktree, branch, startFromOrigin: true }`, rejecting `scratch: true` combined with `projectId` or `worktree`) -> returns `{ threadId, title, link }`.
+  - `sendThread(options: { threadId, message, mode? })` -> calls `t3_thread_send` (`mode: "auto" | "queue" | "steer" | "restart"`).
+  - `readThread(options: { threadId, limit? })` -> calls `t3_thread_read` (`view: "messages"`, `limit: 10`).
+  - `interruptThread(options: { threadId, reason? })` -> calls `t3_thread_interrupt`.
 
 ### Agent Extension & `/t3` Slash Command
 
-- **`t3Extension` (`packages/server/src/t3/extension.ts`):** Installed in `PiDurableService`'s `createRegistry()` with tool descriptions in `packages/server/prompts/tools/` (`t3-start.md`, `t3-send.md`, `t3-list.md`, `t3-show.md`, loaded via `prompts.ts`):
-  - `t3_start` (`replay: "unsafe"`): `{ project, message, title?, worktree?, branch?, provider?, model? }` - launches `T3CodeService.start` and returns `{ threadId, title?, branch?, link? }`.
-  - `t3_send` (`replay: "unsafe"`): `{ threadId, message }` - sends a follow-up message to an existing T3 thread on demand.
-  - `t3_list` (`replay: "safe"`): `{ project }` - lists recent T3 threads (up to 15) for a project.
-  - `t3_show` (`replay: "safe"`): `{ threadId, messages? }` - reads current status and recent messages for a T3 thread on demand.
+- **`t3Extension` (`packages/server/src/t3/extension.ts`):** Installed in `PiDurableService`'s `createRegistry()` with tool descriptions in `packages/server/prompts/tools/` (`t3-projects.md`, `t3-start.md`, `t3-send.md`, `t3-show.md`, `t3-stop.md`, loaded via `prompts.ts`):
+  - `t3_projects` (`replay: "safe"`): lists registered T3 Code projects (`projectId`, name, path) so beansie can resolve a project before calling `t3_start`.
+  - `t3_start` (`replay: "unsafe"`): `{ projectId?, scratch?, title, message, worktree?, branch? }` - launches a thread via `T3CodeService.launchThread` and returns `{ threadId, title, link }`.
+  - `t3_send` (`replay: "unsafe"`): `{ threadId, message, mode? }` - sends a follow-up message to an existing T3 thread on demand.
+  - `t3_show` (`replay: "safe"`): `{ threadId, limit? }` - reads status and recent messages for a T3 thread on demand.
+  - `t3_stop` (`replay: "unsafe"`): `{ threadId, reason? }` - interrupts a running T3 thread on demand.
 - **`/t3` slash command (`discord/commands.ts`):**
   - Extend `CommandRequest` (`discord/commands.ts` & `discord/client.ts`) with `subcommand: string | null` (`interaction.options.getSubcommand(false)`) and `getIntegerOption(name)` for subcommand-based commands (`/t3` and `/schedule`).
-  - `/t3 start project:<path> message:<prompt> [title] [worktree] [branch]` - **public** reply showing title, branch, and clickable T3 link; replace `PUBLIC_COMMANDS.has(request.name)` with a `(request.name, request.subcommand)` check so `/t3 start` is public while `/t3 list` stays ephemeral.
-  - `/t3 list project:<path>` - `project` is required (since `defaultProjectPath` is not populated yet); replies with clickable links for recent threads (bounded to `MAX_MESSAGE_LENGTH`).
+  - `/t3 start title:<str> message:<prompt> [project] [scratch] [worktree] [branch]` - **public** reply showing title and clickable T3 link; replace `PUBLIC_COMMANDS.has(request.name)` with a `(request.name, request.subcommand)` check so `/t3 start` is public while `/t3 projects` stays ephemeral. When `project` is passed, match by `projectId`, name, or path against `listProjects()` (failing clearly if ambiguous or not found).
+  - `/t3 projects` - lists registered T3 Code projects (ephemeral, bounded to `MAX_MESSAGE_LENGTH`).
 
 ---
 
@@ -132,27 +135,28 @@ Follow Phase 2B's `DreamService` pattern (`discord/client.ts:431`) to keep layer
 
 ```text
 packages/server/prompts/tools/
+├── t3-projects.md         # t3_projects tool description
 ├── t3-start.md            # t3_start tool description
 ├── t3-send.md             # t3_send tool description
-├── t3-list.md             # t3_list tool description
 ├── t3-show.md             # t3_show tool description
+├── t3-stop.md             # t3_stop tool description
 └── schedule-job.md        # schedule_job tool description
 
 packages/server/src/
 ├── t3/
-│   ├── client.ts          # T3CodeService (local t3 CLI wrapper via effect/process + stdin - + show enrichment)
-│   └── extension.ts       # t3Extension (t3_start, t3_send, t3_list, t3_show tools)
+│   ├── client.ts          # T3CodeService (@modelcontextprotocol/sdk StreamableHTTPClientTransport)
+│   └── extension.ts       # t3Extension (t3_projects, t3_start, t3_send, t3_show, t3_stop tools)
 └── watchers/
     ├── scheduler.ts       # SchedulerService (15s poller, single-table atomic claim, overlap guard, attachExecutor)
     └── scheduler-extension.ts  # schedulerExtension (per-channel schedule_job tool)
 ```
 
-Phase 3 also touches `storage/gateway-migrations.ts` & `gateway-db.ts` (`scheduled_jobs`, `findChannelBySession`), `prompts.ts`, `runtime/pi-durable.ts` (install `t3Extension` + `schedulerExtension`), `discord/client.ts` & `discord/transport.ts` (subcommands, `attachExecutor`), `discord/router.ts` (`runTurnWithOutcome`, recovered scheduled-turn finalization), `discord/commands.ts` (`/t3`, `/schedule`), `http.ts` (`SchedulesGroup`), and `index.ts` (acyclic wiring).
+Phase 3 also touches `config.ts` & `config.example.yaml` (`t3.mcpUrl`, `t3.mcpToken`), `storage/gateway-migrations.ts` & `gateway-db.ts` (`scheduled_jobs`, `findChannelBySession`), `prompts.ts`, `runtime/pi-durable.ts` (install `t3Extension` + `schedulerExtension`), `discord/client.ts` & `discord/transport.ts` (subcommands, `attachExecutor`), `discord/router.ts` (`runTurnWithOutcome`, recovered scheduled-turn finalization), `discord/commands.ts` (`/t3`, `/schedule`), `http.ts` (`SchedulesGroup`), and `index.ts` (acyclic wiring).
 
 ### Golden Tests for Phase 3 (per `beansie-tests`)
 
-1. **`t3/t3.test.ts` - `T3CodeService` & `t3Extension`:**
-   - Uses a tiny mock `t3` executable verifying stdin `-` prompt passing, `{ threadId, projectId, runId }` launch decoding + `show --messages 0` enrichment (including graceful fallback when enrichment fails), exit-127 `binary_not_found`, paired-flag validation, array slicing on `list`, and `/t3 start` public reply with clickable link.
+1. **`t3/t3.test.ts` - `T3CodeService` (MCP Streamable HTTP) & `t3Extension`:**
+   - Spins up an in-process mock MCP HTTP server (using `@modelcontextprotocol/sdk`) verifying Bearer auth header, `t3_project_list`, `t3_thread_launch` (`workspaceStrategy` + `clientRequestId` + `scratch` conflict validation), `t3_thread_send`, `t3_thread_read`, `t3_thread_interrupt`, disabled mode when `t3.mcpUrl` is unset, reconnect after server restart, and `/t3 start` public reply vs `/t3 projects` ephemeral reply.
 2. **`watchers/scheduler.test.ts` - Cron/once, atomic claim, overlap, recovery & full agent runs:**
    - Verifies 5-field cron (rejecting 6-field and impossible dates like `0 9 31 2 *`), `once` auto-disable, UTC ISO comparison, `runNow` preserving `next_run_at` and checking readiness first, null-safe first-run claims, overlap advancing `next_run_at` (and disabling overlapped `once`), resume recomputing `next_run_at > now`, rejecting `modelOverride` in `channel` mode, rejecting private-thread scheduling before normalization, preserving `running` on `"interrupted"`/`"undelivered"`, and startup reconciliation (including deleted recovered trigger messages).
    - Verifies a due job claims atomically, creates a `new_thread` with verbatim prompt, runs a full `pi-durable` (`faux`) turn, records accurate `completed` vs `failed` outcomes, scopes `schedule_job` to the owning `GuildText` channel, and exercises `GET/POST/PATCH/DELETE /schedules` + `POST /schedules/:id/run`.

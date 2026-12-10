@@ -110,6 +110,90 @@ export interface CompletedDreamRun {
   readonly summary: string | null;
 }
 
+export const ScheduleKind = Schema.Literals(["cron", "once"]);
+
+export type ScheduleKind = typeof ScheduleKind.Type;
+
+export const ThreadMode = Schema.Literals(["new_thread", "channel"]);
+
+export type ThreadMode = typeof ThreadMode.Type;
+
+export const ScheduledJobStatus = Schema.Literals([
+  "running",
+  "completed",
+  "failed",
+  "interrupted",
+]);
+
+export type ScheduledJobStatus = typeof ScheduledJobStatus.Type;
+
+export const TurnSettlement = Schema.Literals([
+  "completed",
+  "failed",
+  "stopped",
+  "interrupted",
+  "rejected",
+  "skipped",
+  "undeliverable",
+  "undelivered",
+  "message_deleted",
+  "disallowed",
+  "recovery_failed",
+]);
+
+export type TurnSettlement = typeof TurnSettlement.Type;
+
+export const ScheduledJob = Schema.Struct({
+  id: Schema.Int,
+  discordChannelId: DiscordId,
+  name: Schema.String,
+  prompt: Schema.String,
+  scheduleKind: ScheduleKind,
+  cronExpr: Schema.NullOr(Schema.String),
+  runAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  threadMode: ThreadMode,
+  modelOverride: Schema.NullOr(Schema.String),
+  enabled: Schema.BooleanFromBit,
+  nextRunAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  lastRunAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  lastStatus: Schema.NullOr(ScheduledJobStatus),
+  lastError: Schema.NullOr(Schema.String),
+  activeMessageId: Schema.NullOr(DiscordId),
+  createdAt: Schema.DateTimeUtcFromString,
+  updatedAt: Schema.DateTimeUtcFromString,
+});
+
+export type ScheduledJob = typeof ScheduledJob.Type;
+
+export type NewScheduledJob = Pick<
+  ScheduledJob,
+  | "discordChannelId"
+  | "name"
+  | "prompt"
+  | "scheduleKind"
+  | "cronExpr"
+  | "runAt"
+  | "threadMode"
+  | "modelOverride"
+  | "nextRunAt"
+>;
+
+export type ScheduledClaim = Data.TaggedEnum<{
+  readonly Claimed: { readonly job: ScheduledJob };
+  readonly Overlapped: { readonly job: ScheduledJob };
+  readonly Stale: Record<never, never>;
+}>;
+
+export const ScheduledClaim = Data.taggedEnum<ScheduledClaim>();
+
+export type ManualClaim = Data.TaggedEnum<{
+  readonly Claimed: { readonly job: ScheduledJob };
+  readonly Running: Record<never, never>;
+  readonly Missing: Record<never, never>;
+}>;
+
+export const ManualClaim = Data.taggedEnum<ManualClaim>();
+
 export interface SearchHistoryOptions {
   readonly discordChannelId?: string | undefined;
   readonly limit?: number | undefined;
@@ -303,6 +387,225 @@ const makeGatewayDb = Effect.gen(function* () {
     execute: (id) => sql`
       SELECT * FROM discord_turns
       WHERE completed_at IS NULL AND (discord_message_id = ${id} OR reply_message_id = ${id})
+    `,
+  });
+
+  const findChannelSessionBySession = SqlSchema.findOneOption({
+    Request: Schema.NonEmptyString,
+    Result: ChannelSession,
+    execute: (sessionId) => sql`
+      SELECT * FROM channel_sessions WHERE session_id = ${sessionId}
+      ORDER BY created_at DESC, discord_channel_id
+      LIMIT 1
+    `,
+  });
+
+  const settleJobByMessage = SqlSchema.void({
+    Request: Schema.Struct({
+      activeMessageId: DiscordId,
+      lastStatus: ScheduledJobStatus,
+      lastError: Schema.NullOr(Schema.String),
+      updatedAt: Schema.DateTimeUtcFromString,
+    }),
+    execute: ({ activeMessageId, lastStatus, lastError, updatedAt }) => sql`
+      UPDATE scheduled_jobs
+      SET last_status = ${lastStatus}, last_error = ${lastError}, active_message_id = NULL,
+        updated_at = ${updatedAt}
+      WHERE active_message_id = ${activeMessageId} AND last_status = 'running'
+    `,
+  });
+
+  const ChannelScope = Schema.NullOr(DiscordId);
+
+  const findScheduledJobs = SqlSchema.findAll({
+    Request: ChannelScope,
+    Result: ScheduledJob,
+    execute: (channelId) => sql`
+      SELECT * FROM scheduled_jobs
+      WHERE (${channelId} IS NULL OR discord_channel_id = ${channelId})
+      ORDER BY id
+    `,
+  });
+
+  const findScheduledJob = SqlSchema.findOneOption({
+    Request: Schema.Struct({ id: Schema.Int, channelId: ChannelScope }),
+    Result: ScheduledJob,
+    execute: ({ id, channelId }) => sql`
+      SELECT * FROM scheduled_jobs
+      WHERE id = ${id} AND (${channelId} IS NULL OR discord_channel_id = ${channelId})
+    `,
+  });
+
+  const findDueScheduledJobs = SqlSchema.findAll({
+    Request: Schema.DateTimeUtcFromString,
+    Result: ScheduledJob,
+    execute: (now) => sql`
+      SELECT * FROM scheduled_jobs
+      WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ${now}
+      ORDER BY next_run_at, id
+    `,
+  });
+
+  const insertScheduledJob = SqlSchema.findOne({
+    Request: ScheduledJob.mapFields((fields) => {
+      const { id: _, ...rest } = fields;
+      return rest;
+    }),
+    Result: ScheduledJob,
+    execute: (job) => sql`INSERT INTO scheduled_jobs ${sql.insert(job)} RETURNING *`,
+  });
+
+  const writeScheduledJobPaused = SqlSchema.findOneOption({
+    Request: Schema.Struct({
+      id: Schema.Int,
+      channelId: ChannelScope,
+      updatedAt: Schema.DateTimeUtcFromString,
+    }),
+    Result: ScheduledJob,
+    execute: ({ id, channelId, updatedAt }) => sql`
+      UPDATE scheduled_jobs
+      SET enabled = 0, next_run_at = NULL, updated_at = ${updatedAt}
+      WHERE id = ${id} AND (${channelId} IS NULL OR discord_channel_id = ${channelId})
+      RETURNING *
+    `,
+  });
+
+  const writeScheduledJobResumed = SqlSchema.findOneOption({
+    Request: Schema.Struct({
+      id: Schema.Int,
+      channelId: ChannelScope,
+      nextRunAt: Schema.DateTimeUtcFromString,
+      updatedAt: Schema.DateTimeUtcFromString,
+    }),
+    Result: ScheduledJob,
+    execute: ({ id, channelId, nextRunAt, updatedAt }) => sql`
+      UPDATE scheduled_jobs
+      SET enabled = 1, next_run_at = ${nextRunAt}, updated_at = ${updatedAt}
+      WHERE id = ${id} AND (${channelId} IS NULL OR discord_channel_id = ${channelId})
+        AND enabled = 0
+        AND (
+          schedule_kind = 'cron'
+          OR (
+            (last_status IS NULL OR last_status != 'running')
+            AND run_at IS NOT NULL AND run_at > ${updatedAt}
+          )
+        )
+      RETURNING *
+    `,
+  });
+
+  const removeScheduledJob = SqlSchema.findOneOption({
+    Request: Schema.Struct({ id: Schema.Int, channelId: ChannelScope }),
+    Result: Schema.Struct({ id: Schema.Int }),
+    execute: ({ id, channelId }) => sql`
+      DELETE FROM scheduled_jobs
+      WHERE id = ${id} AND (${channelId} IS NULL OR discord_channel_id = ${channelId})
+      RETURNING id
+    `,
+  });
+
+  const DueClaim = Schema.Struct({
+    id: Schema.Int,
+    expectedNextRunAt: Schema.DateTimeUtcFromString,
+    now: Schema.DateTimeUtcFromString,
+    nextRunAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  });
+
+  const advanceOverlappedJob = SqlSchema.findOneOption({
+    Request: DueClaim,
+    Result: ScheduledJob,
+    execute: ({ id, expectedNextRunAt, now, nextRunAt }) => sql`
+      UPDATE scheduled_jobs
+      SET next_run_at = ${nextRunAt},
+        enabled = CASE WHEN ${nextRunAt} IS NULL THEN 0 ELSE 1 END,
+        updated_at = ${now}
+      WHERE id = ${id} AND enabled = 1 AND next_run_at = ${expectedNextRunAt}
+        AND next_run_at <= ${now} AND last_status = 'running'
+      RETURNING *
+    `,
+  });
+
+  const claimDueJob = SqlSchema.findOneOption({
+    Request: DueClaim,
+    Result: ScheduledJob,
+    execute: ({ id, expectedNextRunAt, now, nextRunAt }) => sql`
+      UPDATE scheduled_jobs
+      SET last_status = 'running', last_run_at = ${now}, last_error = NULL,
+        active_message_id = NULL, next_run_at = ${nextRunAt},
+        enabled = CASE WHEN ${nextRunAt} IS NULL THEN 0 ELSE 1 END,
+        updated_at = ${now}
+      WHERE id = ${id} AND enabled = 1 AND next_run_at = ${expectedNextRunAt}
+        AND next_run_at <= ${now} AND (last_status IS NULL OR last_status != 'running')
+      RETURNING *
+    `,
+  });
+
+  const claimManualJob = SqlSchema.findOneOption({
+    Request: Schema.Struct({
+      id: Schema.Int,
+      channelId: ChannelScope,
+      now: Schema.DateTimeUtcFromString,
+    }),
+    Result: ScheduledJob,
+    execute: ({ id, channelId, now }) => sql`
+      UPDATE scheduled_jobs
+      SET last_status = 'running', last_run_at = ${now}, last_error = NULL,
+        active_message_id = NULL, updated_at = ${now}
+      WHERE id = ${id} AND (${channelId} IS NULL OR discord_channel_id = ${channelId})
+        AND (last_status IS NULL OR last_status != 'running')
+      RETURNING *
+    `,
+  });
+
+  const writeJobActiveMessage = SqlSchema.void({
+    Request: Schema.Struct({
+      id: Schema.Int,
+      activeMessageId: DiscordId,
+      updatedAt: Schema.DateTimeUtcFromString,
+    }),
+    execute: ({ id, activeMessageId, updatedAt }) => sql`
+      UPDATE scheduled_jobs SET active_message_id = ${activeMessageId}, updated_at = ${updatedAt}
+      WHERE id = ${id} AND last_status = 'running' AND active_message_id IS NULL
+    `,
+  });
+
+  const writeJobStatus = SqlSchema.void({
+    Request: Schema.Struct({
+      id: Schema.Int,
+      expectedActiveMessageId: Schema.NullOr(DiscordId),
+      lastStatus: ScheduledJobStatus,
+      lastError: Schema.NullOr(Schema.String),
+      updatedAt: Schema.DateTimeUtcFromString,
+    }),
+    execute: ({ id, expectedActiveMessageId, lastStatus, lastError, updatedAt }) => sql`
+      UPDATE scheduled_jobs
+      SET last_status = ${lastStatus}, last_error = ${lastError}, active_message_id = NULL,
+        updated_at = ${updatedAt}
+      WHERE id = ${id} AND last_status = 'running'
+        AND active_message_id IS ${expectedActiveMessageId}
+        AND NOT EXISTS (
+          SELECT 1 FROM discord_turns
+          WHERE discord_turns.discord_message_id = scheduled_jobs.active_message_id
+            AND discord_turns.completed_at IS NULL
+        )
+    `,
+  });
+
+  const markInterruptedJobs = SqlSchema.findAll({
+    Request: Schema.DateTimeUtcFromString,
+    Result: Schema.Struct({ id: Schema.Int }),
+    execute: (updatedAt) => sql`
+      UPDATE scheduled_jobs
+      SET last_status = 'interrupted', last_error = 'interrupted_by_restart',
+        active_message_id = NULL, updated_at = ${updatedAt}
+      WHERE last_status = 'running' AND (
+        active_message_id IS NULL OR NOT EXISTS (
+          SELECT 1 FROM discord_turns
+          WHERE discord_turns.discord_message_id = scheduled_jobs.active_message_id
+            AND discord_turns.completed_at IS NULL
+        )
+      )
+      RETURNING id
     `,
   });
 
@@ -556,9 +859,26 @@ const makeGatewayDb = Effect.gen(function* () {
     toDbError("setTurnReply"),
   );
 
-  const completeTurn = Effect.fn("GatewayDb.completeTurn")(function* (discordMessageId: string) {
+  const completeTurn = Effect.fn("GatewayDb.completeTurn")(function* (
+    discordMessageId: string,
+    outcome: TurnSettlement,
+  ) {
     const completedAt = yield* DateTime.now;
-    yield* updateTurnCompleted({ discordMessageId, completedAt });
+    const isCompleted = outcome === "completed";
+    yield* sql.withTransaction(
+      Effect.all(
+        [
+          updateTurnCompleted({ discordMessageId, completedAt }),
+          settleJobByMessage({
+            activeMessageId: discordMessageId,
+            lastStatus: isCompleted ? "completed" : "failed",
+            lastError: isCompleted ? null : outcome,
+            updatedAt: completedAt,
+          }),
+        ],
+        { discard: true },
+      ),
+    );
   }, toDbError("completeTurn"));
 
   const hasDiscordTurn = Effect.fn("GatewayDb.hasDiscordTurn")(
@@ -575,6 +895,136 @@ const makeGatewayDb = Effect.gen(function* () {
     (messageOrReplyId: string) => findUnfinishedTurn(messageOrReplyId),
     toDbError("getUnfinishedTurn"),
   );
+
+  const findChannelBySession = Effect.fn("GatewayDb.findChannelBySession")(
+    (sessionId: string) => findChannelSessionBySession(sessionId),
+    toDbError("findChannelBySession"),
+  );
+
+  const listScheduledJobs = Effect.fn("GatewayDb.listScheduledJobs")(
+    (channelId?: string) => findScheduledJobs(channelId ?? null),
+    toDbError("listScheduledJobs"),
+  );
+
+  const getScheduledJob = Effect.fn("GatewayDb.getScheduledJob")(
+    (id: number, channelId?: string) => findScheduledJob({ id, channelId: channelId ?? null }),
+    toDbError("getScheduledJob"),
+  );
+
+  const listDueScheduledJobs = Effect.fn("GatewayDb.listDueScheduledJobs")(
+    (now: DateTime.Utc) => findDueScheduledJobs(now),
+    toDbError("listDueScheduledJobs"),
+  );
+
+  const createScheduledJob = Effect.fn("GatewayDb.createScheduledJob")(function* (
+    job: NewScheduledJob,
+  ) {
+    const now = yield* DateTime.now;
+    return yield* insertScheduledJob({
+      ...job,
+      enabled: true,
+      lastRunAt: null,
+      lastStatus: null,
+      lastError: null,
+      activeMessageId: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+  }, toDbError("createScheduledJob"));
+
+  const pauseScheduledJob = Effect.fn("GatewayDb.pauseScheduledJob")(function* (
+    id: number,
+    channelId?: string,
+  ) {
+    const updatedAt = yield* DateTime.now;
+    return yield* writeScheduledJobPaused({ id, channelId: channelId ?? null, updatedAt });
+  }, toDbError("pauseScheduledJob"));
+
+  const resumeScheduledJob = Effect.fn("GatewayDb.resumeScheduledJob")(function* (
+    id: number,
+    nextRunAt: DateTime.Utc,
+    channelId?: string,
+  ) {
+    const updatedAt = yield* DateTime.now;
+    return yield* writeScheduledJobResumed({
+      id,
+      channelId: channelId ?? null,
+      nextRunAt,
+      updatedAt,
+    });
+  }, toDbError("resumeScheduledJob"));
+
+  const deleteScheduledJob = Effect.fn("GatewayDb.deleteScheduledJob")(
+    (id: number, channelId?: string) =>
+      removeScheduledJob({ id, channelId: channelId ?? null }).pipe(Effect.map(Option.isSome)),
+    toDbError("deleteScheduledJob"),
+  );
+
+  const claimScheduledJob = Effect.fn("GatewayDb.claimScheduledJob")(
+    (
+      id: number,
+      expectedNextRunAt: DateTime.Utc,
+      now: DateTime.Utc,
+      nextRunAt: DateTime.Utc | null,
+    ) =>
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const claim = { id, expectedNextRunAt, now, nextRunAt };
+          const overlapped = yield* advanceOverlappedJob(claim);
+          if (Option.isSome(overlapped)) {
+            return ScheduledClaim.Overlapped({ job: overlapped.value });
+          }
+          const claimed = yield* claimDueJob(claim);
+          if (Option.isSome(claimed)) {
+            return ScheduledClaim.Claimed({ job: claimed.value });
+          }
+          return ScheduledClaim.Stale();
+        }),
+      ),
+    toDbError("claimScheduledJob"),
+  );
+
+  const claimManualScheduledJob = Effect.fn("GatewayDb.claimManualScheduledJob")(
+    (id: number, now: DateTime.Utc, channelId?: string) =>
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const scope = channelId ?? null;
+          const claimed = yield* claimManualJob({ id, channelId: scope, now });
+          if (Option.isSome(claimed)) {
+            return ManualClaim.Claimed({ job: claimed.value });
+          }
+          const existing = yield* findScheduledJob({ id, channelId: scope });
+          return Option.isSome(existing) ? ManualClaim.Running() : ManualClaim.Missing();
+        }),
+      ),
+    toDbError("claimManualScheduledJob"),
+  );
+
+  const setScheduledJobActiveMessage = Effect.fn("GatewayDb.setScheduledJobActiveMessage")(
+    function* (id: number, activeMessageId: string) {
+      const updatedAt = yield* DateTime.now;
+      yield* writeJobActiveMessage({ id, activeMessageId, updatedAt });
+    },
+    toDbError("setScheduledJobActiveMessage"),
+  );
+
+  const setScheduledJobStatus = Effect.fn("GatewayDb.setScheduledJobStatus")(function* (
+    id: number,
+    expectedActiveMessageId: string | null,
+    lastStatus: ScheduledJobStatus,
+    lastError: string | null,
+  ) {
+    const updatedAt = yield* DateTime.now;
+    yield* writeJobStatus({ id, expectedActiveMessageId, lastStatus, lastError, updatedAt });
+  }, toDbError("setScheduledJobStatus"));
+
+  const reconcileInterruptedScheduledJobs = Effect.fn(
+    "GatewayDb.reconcileInterruptedScheduledJobs",
+  )(function* () {
+    const updatedAt = yield* DateTime.now;
+    const rows = yield* markInterruptedJobs(updatedAt);
+    return rows.length;
+  }, toDbError("reconcileInterruptedScheduledJobs"));
 
   const getDreamState = Effect.fn("GatewayDb.getDreamState")(function* () {
     const now = yield* DateTime.now;
@@ -677,6 +1127,19 @@ const makeGatewayDb = Effect.gen(function* () {
     hasDiscordTurn,
     listUnfinishedTurns,
     getUnfinishedTurn,
+    findChannelBySession,
+    listScheduledJobs,
+    getScheduledJob,
+    listDueScheduledJobs,
+    createScheduledJob,
+    pauseScheduledJob,
+    resumeScheduledJob,
+    deleteScheduledJob,
+    claimScheduledJob,
+    claimManualScheduledJob,
+    setScheduledJobActiveMessage,
+    setScheduledJobStatus,
+    reconcileInterruptedScheduledJobs,
     getDreamState,
     updateDreamSchedule,
     setDreamOverdueAlertAt,
@@ -764,12 +1227,64 @@ export class GatewayDb extends Context.Service<
       discordMessageId: string,
       replyMessageId: string,
     ) => Effect.Effect<void, DbError>;
-    readonly completeTurn: (discordMessageId: string) => Effect.Effect<void, DbError>;
+    readonly completeTurn: (
+      discordMessageId: string,
+      outcome: TurnSettlement,
+    ) => Effect.Effect<void, DbError>;
     readonly hasDiscordTurn: (discordMessageId: string) => Effect.Effect<boolean, DbError>;
     readonly listUnfinishedTurns: () => Effect.Effect<ReadonlyArray<DiscordTurn>, DbError>;
     readonly getUnfinishedTurn: (
       messageOrReplyId: string,
     ) => Effect.Effect<Option.Option<DiscordTurn>, DbError>;
+    readonly findChannelBySession: (
+      sessionId: string,
+    ) => Effect.Effect<Option.Option<ChannelSession>, DbError>;
+    readonly listScheduledJobs: (
+      channelId?: string,
+    ) => Effect.Effect<ReadonlyArray<ScheduledJob>, DbError>;
+    readonly getScheduledJob: (
+      id: number,
+      channelId?: string,
+    ) => Effect.Effect<Option.Option<ScheduledJob>, DbError>;
+    readonly listDueScheduledJobs: (
+      now: DateTime.Utc,
+    ) => Effect.Effect<ReadonlyArray<ScheduledJob>, DbError>;
+    readonly createScheduledJob: (job: NewScheduledJob) => Effect.Effect<ScheduledJob, DbError>;
+    readonly pauseScheduledJob: (
+      id: number,
+      channelId?: string,
+    ) => Effect.Effect<Option.Option<ScheduledJob>, DbError>;
+    readonly resumeScheduledJob: (
+      id: number,
+      nextRunAt: DateTime.Utc,
+      channelId?: string,
+    ) => Effect.Effect<Option.Option<ScheduledJob>, DbError>;
+    readonly deleteScheduledJob: (
+      id: number,
+      channelId?: string,
+    ) => Effect.Effect<boolean, DbError>;
+    readonly claimScheduledJob: (
+      id: number,
+      expectedNextRunAt: DateTime.Utc,
+      now: DateTime.Utc,
+      nextRunAt: DateTime.Utc | null,
+    ) => Effect.Effect<ScheduledClaim, DbError>;
+    readonly claimManualScheduledJob: (
+      id: number,
+      now: DateTime.Utc,
+      channelId?: string,
+    ) => Effect.Effect<ManualClaim, DbError>;
+    readonly setScheduledJobActiveMessage: (
+      id: number,
+      activeMessageId: string,
+    ) => Effect.Effect<void, DbError>;
+    readonly setScheduledJobStatus: (
+      id: number,
+      expectedActiveMessageId: string | null,
+      lastStatus: ScheduledJobStatus,
+      lastError: string | null,
+    ) => Effect.Effect<void, DbError>;
+    readonly reconcileInterruptedScheduledJobs: () => Effect.Effect<number, DbError>;
     readonly getDreamState: () => Effect.Effect<DreamState, DbError>;
     readonly updateDreamSchedule: (schedule: DreamSchedule) => Effect.Effect<DreamState, DbError>;
     readonly setDreamOverdueAlertAt: (at: DateTime.Utc) => Effect.Effect<void, DbError>;

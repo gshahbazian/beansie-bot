@@ -17,6 +17,7 @@ import { BackendRouter } from "../runtime/models.ts";
 import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
 import { T3CodeService } from "../t3/client.ts";
+import { SchedulerService } from "../watchers/scheduler.ts";
 import { MemoryStore } from "./store.ts";
 
 const GENERAL = "200000000000000001";
@@ -33,6 +34,7 @@ const setup = Effect.fnUntraced(function* () {
   const models = createModels();
   models.setProvider(faux.provider);
   const layer = PiDurableService.layer.pipe(
+    Layer.provideMerge(SchedulerService.layer),
     Layer.provideMerge(
       Layer.mergeAll(
         BackendRouter.layerModels(models),

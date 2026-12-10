@@ -25,6 +25,7 @@ import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb, gatewaySqlLayer } from "../storage/gateway-db.ts";
 import { Transcripts } from "../storage/transcripts.ts";
 import { T3CodeService } from "../t3/client.ts";
+import { SchedulerService } from "../watchers/scheduler.ts";
 import {
   DreamAlreadyRunningError,
   DreamError,
@@ -92,6 +93,7 @@ models:
 
   const layer = DreamService.layer.pipe(
     Layer.provideMerge(PiDurableService.layer),
+    Layer.provideMerge(SchedulerService.layer),
     Layer.provideMerge(
       Layer.mergeAll(GatewayDb.layer, Transcripts.layer, MemoryStore.layer, T3CodeService.layer),
     ),

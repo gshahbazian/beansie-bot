@@ -10,7 +10,7 @@ import {
   Routes,
   Status,
 } from "discord.js";
-import { Cause, Context, Effect, FiberSet, Layer, Redacted, Schema } from "effect";
+import { Cause, Context, Effect, FiberSet, Layer, Redacted, Schedule, Schema } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import type {
   AutocompleteInteraction,
@@ -30,8 +30,10 @@ import { AppConfig } from "../config.ts";
 import { errorForLog } from "../logging.ts";
 import { DreamService } from "../memory/dream.ts";
 import { traced } from "../telemetry.ts";
+import { SchedulerService } from "../watchers/scheduler.ts";
 import { COMMAND_DEFINITIONS, DiscordCommands } from "./commands.ts";
 import { DiscordRouter } from "./router.ts";
+import { ScheduledExecutor } from "./scheduled.ts";
 import { ChannelSessions } from "./sessions.ts";
 import { DiscordError, DiscordTransport } from "./transport.ts";
 import type { AutocompleteRequest, CommandRequest } from "./commands.ts";
@@ -366,7 +368,7 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
   );
   const transport = yield* makeTransport(client, guildId);
   const services = yield* Layer.build(
-    DiscordCommands.layer.pipe(
+    Layer.mergeAll(DiscordCommands.layer, ScheduledExecutor.layer).pipe(
       Layer.provideMerge(DiscordRouter.layer),
       Layer.provideMerge(ChannelSessions.layer),
       Layer.provide(Layer.succeed(DiscordTransport, transport)),
@@ -377,7 +379,29 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
   const sessions = Context.get(services, ChannelSessions);
   const alerts = yield* AlertsService;
   const dream = yield* DreamService;
+  const scheduler = yield* SchedulerService;
+  const executor = Context.get(services, ScheduledExecutor);
   const runFork = yield* FiberSet.makeRuntime();
+  yield* Effect.addFinalizer(() => scheduler.detachExecutor);
+
+  const tryStartScheduler = Effect.gen(function* () {
+    const isReconciled = yield* scheduler.reconcileStartup;
+    const isRecovered = yield* router.recoverTurns;
+    if (!isReconciled || !isRecovered) {
+      yield* Effect.logError("Scheduled jobs stay paused until startup recovery succeeds");
+      return false;
+    }
+    yield* scheduler.attachExecutor(executor);
+    return true;
+  });
+
+  const startScheduler = tryStartScheduler.pipe(
+    Effect.repeat({
+      schedule: Schedule.spaced("5 seconds"),
+      until: (started) => started,
+    }),
+    Effect.asVoid,
+  );
 
   const listen = <Event extends keyof ClientEvents>(
     event: Event,
@@ -438,10 +462,7 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
           .pipe(Effect.catchCause(() => Effect.logWarning("Could not prepare the startup notice"))),
       ),
       Effect.andThen(
-        Effect.all([registerCommands, router.recoverTurns], {
-          concurrency: "unbounded",
-          discard: true,
-        }),
+        Effect.all([registerCommands, startScheduler], { concurrency: "unbounded", discard: true }),
       ),
     ),
   );

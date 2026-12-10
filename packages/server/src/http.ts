@@ -8,14 +8,22 @@ import {
   HttpApiSchema,
 } from "effect/http-api";
 
+import { DiscordId } from "./discord-id.ts";
 import { DiscordService } from "./discord/client.ts";
 import { DreamService, formatDreamFailure } from "./memory/dream.ts";
 import { PiDurableService, TurnEvent } from "./runtime/pi-durable.ts";
 import { GatewayDb } from "./storage/gateway-db.ts";
 import type { BackendError } from "./runtime/models.ts";
 import type { PiDurableError } from "./runtime/pi-durable.ts";
-import { DreamRunStatus } from "./storage/gateway-db.ts";
+import {
+  DreamRunStatus,
+  ScheduledJobStatus,
+  ScheduleKind,
+  ThreadMode,
+} from "./storage/gateway-db.ts";
 import type { DbError } from "./storage/gateway-db.ts";
+import { SchedulerService, toJobView } from "./watchers/scheduler.ts";
+import type { ScheduleError } from "./watchers/scheduler.ts";
 
 const LOOPBACK_HOST = /^(?:127\.0\.0\.1|\[::1\]|localhost)(?::\d{1,5})?$/iu;
 
@@ -118,6 +126,38 @@ const DreamRunResult = Schema.Struct({
   hasMore: Schema.Boolean,
 });
 
+const ScheduledJobView = Schema.Struct({
+  id: Schema.Int,
+  channelId: Schema.String,
+  name: Schema.String,
+  prompt: Schema.String,
+  scheduleKind: ScheduleKind,
+  cronExpr: Schema.NullOr(Schema.String),
+  runAt: Schema.NullOr(Schema.String),
+  threadMode: ThreadMode,
+  modelOverride: Schema.NullOr(Schema.String),
+  enabled: Schema.Boolean,
+  nextRunAt: Schema.NullOr(Schema.String),
+  lastRunAt: Schema.NullOr(Schema.String),
+  lastStatus: Schema.NullOr(ScheduledJobStatus),
+  lastError: Schema.NullOr(Schema.String),
+  activeMessageId: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+
+const CreatedSchedule = ScheduledJobView.pipe(HttpApiSchema.status(201));
+
+const StartedSchedule = Schema.Struct({ started: ScheduledJobView }).pipe(
+  HttpApiSchema.status(202),
+);
+
+const ScheduleParams = { id: Schema.String };
+
+const SchedulePatch = Schema.Struct({ enabled: Schema.Boolean });
+
+const decodeSchedulePatch = Schema.decodeUnknownEffect(SchedulePatch);
+
 export class InvalidRequest extends Schema.TaggedError<InvalidRequest>()(
   "InvalidRequest",
   { message: Schema.String },
@@ -159,6 +199,20 @@ export class DreamFailed extends Schema.TaggedError<DreamFailed>()(
   { message: Schema.String },
   { httpApiStatus: 502 },
 ) {}
+
+export class ScheduleBusy extends Schema.TaggedError<ScheduleBusy>()(
+  "ScheduleBusy",
+  { message: Schema.String },
+  { httpApiStatus: 409 },
+) {}
+
+export class ServiceUnavailable extends Schema.TaggedError<ServiceUnavailable>()(
+  "ServiceUnavailable",
+  { message: Schema.String },
+  { httpApiStatus: 503 },
+) {}
+
+const ScheduleErrors = [InvalidRequest, NotFound, ScheduleBusy, ServiceUnavailable, ServerError];
 
 const SessionErrors = [InvalidRequest, NotFound, TurnAborted, TurnFailed, ServerError];
 
@@ -261,10 +315,58 @@ export class DreamGroup extends HttpApiGroup.make("dream")
     }),
   ) {}
 
+export class SchedulesGroup extends HttpApiGroup.make("schedules")
+  .add(
+    HttpApiEndpoint.get("list", "/schedules", {
+      query: { channelId: Schema.optionalKey(DiscordId) },
+      success: Schema.Struct({ schedules: Schema.Array(ScheduledJobView) }),
+      error: ScheduleErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("create", "/schedules", {
+      payload: Schema.Struct({
+        channelId: DiscordId,
+        name: Schema.String,
+        prompt: Schema.String,
+        scheduleKind: ScheduleKind,
+        cronExpr: Schema.optionalKey(Schema.String),
+        runAt: Schema.optionalKey(Schema.String),
+        threadMode: Schema.optionalKey(ThreadMode),
+        modelOverride: Schema.optionalKey(Schema.String),
+      }),
+      success: CreatedSchedule,
+      error: ScheduleErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.patch("update", "/schedules/:id", {
+      params: ScheduleParams,
+      payload: Schema.Record(Schema.String, Schema.Unknown),
+      success: ScheduledJobView,
+      error: ScheduleErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.delete("delete", "/schedules/:id", {
+      params: ScheduleParams,
+      success: Schema.Struct({ ok: Schema.Literal(true) }),
+      error: ScheduleErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("run", "/schedules/:id/run", {
+      params: ScheduleParams,
+      success: StartedSchedule,
+      error: ScheduleErrors,
+    }),
+  ) {}
+
 export class BeansieApi extends HttpApi.make("beansie-bot")
   .add(SystemGroup)
   .add(SessionsGroup)
-  .add(DreamGroup) {}
+  .add(DreamGroup)
+  .add(SchedulesGroup) {}
 
 const piDurableErrors = {
   session_not_found: (message: string) => new NotFound({ message }),
@@ -529,6 +631,85 @@ const DreamGroupLive = HttpApiBuilder.group(BeansieApi, "dream", (handlers) =>
   }),
 );
 
+type ScheduleHttpError =
+  | InvalidRequest
+  | NotFound
+  | ScheduleBusy
+  | ServiceUnavailable
+  | ServerError;
+
+const scheduleErrors = {
+  invalid: (message: string) => new InvalidRequest({ message }),
+  not_found: (message: string) => new NotFound({ message }),
+  already_running: (message: string) => new ScheduleBusy({ message }),
+  not_ready: (message: string) => new ServiceUnavailable({ message }),
+} satisfies Record<ScheduleError["reason"], (message: string) => ScheduleHttpError>;
+
+const toScheduleHttpError = (error: ScheduleError | DbError | InvalidRequest | NotFound) =>
+  Match.valueTags(error, {
+    ScheduleError: ({ reason, message }): ScheduleHttpError => scheduleErrors[reason](message),
+    DbError: databaseFailed,
+    InvalidRequest: Function.identity,
+    NotFound: Function.identity,
+  });
+
+const parseScheduleId = Effect.fnUntraced(function* (id: string) {
+  const parsed = Number(id);
+  if (!/^\d+$/u.test(id) || !Number.isSafeInteger(parsed)) {
+    return yield* new NotFound({ message: `No schedule #${id}.` });
+  }
+  return parsed;
+});
+
+const SchedulesGroupLive = HttpApiBuilder.group(BeansieApi, "schedules", (handlers) =>
+  Effect.gen(function* () {
+    const scheduler = yield* SchedulerService;
+
+    const update = Effect.fnUntraced(function* (rawId: string, payload: unknown) {
+      const id = yield* parseScheduleId(rawId);
+      const { enabled } = yield* decodeSchedulePatch(payload, { onExcessProperty: "error" }).pipe(
+        Effect.mapError(
+          () =>
+            new InvalidRequest({ message: "PATCH /schedules/:id takes only { enabled: boolean }" }),
+        ),
+      );
+      return toJobView(yield* scheduler.setEnabled(id, enabled));
+    });
+
+    return handlers
+      .handle("list", ({ query }) =>
+        scheduler.listJobs(query.channelId).pipe(
+          Effect.map((jobs) => ({ schedules: jobs.map(toJobView) })),
+          Effect.mapError(toScheduleHttpError),
+        ),
+      )
+      .handle("create", ({ payload }) => {
+        const { channelId, ...rest } = payload;
+        return scheduler.createJob({ ...rest, discordChannelId: channelId }).pipe(
+          Effect.map((job) => CreatedSchedule.make(toJobView(job))),
+          Effect.mapError(toScheduleHttpError),
+        );
+      })
+      .handle("update", ({ params, payload }) =>
+        update(params.id, payload).pipe(Effect.mapError(toScheduleHttpError)),
+      )
+      .handle("delete", ({ params }) =>
+        parseScheduleId(params.id).pipe(
+          Effect.flatMap((id) => scheduler.deleteJob(id)),
+          Effect.as({ ok: true as const }),
+          Effect.mapError(toScheduleHttpError),
+        ),
+      )
+      .handle("run", ({ params }) =>
+        parseScheduleId(params.id).pipe(
+          Effect.flatMap((id) => scheduler.runNow(id)),
+          Effect.map((job) => StartedSchedule.make({ started: toJobView(job) })),
+          Effect.mapError(toScheduleHttpError),
+        ),
+      );
+  }),
+);
+
 const isForbidden = (request: HttpServerRequest.HttpServerRequest) => {
   const { host, origin } = request.headers;
   if (host !== undefined && !LOOPBACK_HOST.test(host)) {
@@ -550,5 +731,5 @@ export const LoopbackGuardLayer = HttpRouter.middleware(
 );
 
 export const BeansieApiLayer = HttpApiBuilder.layer(BeansieApi).pipe(
-  Layer.provide([SystemGroupLive, SessionsGroupLive, DreamGroupLive]),
+  Layer.provide([SystemGroupLive, SessionsGroupLive, DreamGroupLive, SchedulesGroupLive]),
 );

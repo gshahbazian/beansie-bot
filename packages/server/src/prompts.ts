@@ -21,6 +21,7 @@ export const PROMPT_FILES = {
   "tools/t3-send": "tools/t3-send.md",
   "tools/t3-show": "tools/t3-show.md",
   "tools/t3-stop": "tools/t3-stop.md",
+  "tools/schedule-job": "tools/schedule-job.md",
 } as const;
 
 export type PromptId = keyof typeof PROMPT_FILES;

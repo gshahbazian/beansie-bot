@@ -14,8 +14,10 @@ import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
 import { Transcripts } from "../storage/transcripts.ts";
 import { T3CodeService } from "../t3/client.ts";
+import { SchedulerService } from "../watchers/scheduler.ts";
 import { DiscordCommands } from "./commands.ts";
 import { DiscordRouter } from "./router.ts";
+import { ScheduledExecutor } from "./scheduled.ts";
 import { ChannelSessions } from "./sessions.ts";
 import { DiscordError, DiscordTransport } from "./transport.ts";
 import type { Message } from "@earendil-works/pi-ai";
@@ -47,6 +49,7 @@ export class FakeDiscord {
   readonly messages = new Map<string, StoredMessage>();
   readonly downloads = new Map<string, Uint8Array>();
   failNextSend: ((payload: OutboundMessage) => boolean) | undefined;
+  rejectReplies: DiscordError["reason"] | undefined;
   failNextHistoryFetch = false;
   historyFetches = 0;
   #lastId = SnowflakeUtil.generate();
@@ -154,6 +157,13 @@ export class FakeDiscord {
 
   readonly #maybeFailSend = (payload: OutboundMessage) =>
     Effect.suspend(() => {
+      if (payload.replyTo !== undefined && this.rejectReplies !== undefined) {
+        return new DiscordError({
+          operation: "sendMessage",
+          reason: this.rejectReplies,
+          message: "Discord rejected the reply",
+        });
+      }
       if (this.failNextSend?.(payload) !== true) {
         return Effect.void;
       }
@@ -253,12 +263,13 @@ models:
   models.setProvider(faux.provider);
 
   const discord = new FakeDiscord();
-  const layer = DiscordCommands.layer.pipe(
+  const layer = Layer.mergeAll(DiscordCommands.layer, ScheduledExecutor.layer).pipe(
     Layer.provideMerge(DiscordRouter.layer),
     Layer.provideMerge(ChannelSessions.layer),
     Layer.provideMerge(discord.layer),
     Layer.provideMerge(DreamService.layer),
     Layer.provideMerge(PiDurableService.layer),
+    Layer.provideMerge(SchedulerService.layer),
     Layer.provideMerge(
       Layer.mergeAll(GatewayDb.layer, Transcripts.layer, MemoryStore.layer, T3CodeService.layer),
     ),

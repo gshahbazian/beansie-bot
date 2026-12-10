@@ -24,6 +24,7 @@ import { AppConfig } from "../config.ts";
 import { MemoryStore } from "../memory/store.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
 import { T3CodeService } from "../t3/client.ts";
+import { SchedulerService } from "../watchers/scheduler.ts";
 import { CliStatusBus } from "./cli-providers/status.ts";
 import { HostEnvironment } from "./host-env.ts";
 import { BackendRouter } from "./models.ts";
@@ -86,6 +87,7 @@ const setup = Effect.fnUntraced(function* (cliEnv?: Record<string, string>) {
 
   const router = cliEnv === undefined ? BackendRouter.layerModels(models) : BackendRouter.layer;
   const layer = PiDurableService.layer.pipe(
+    Layer.provide(SchedulerService.layer),
     Layer.provide(Layer.mergeAll(router, GatewayDb.layer, MemoryStore.layer, T3CodeService.layer)),
     Layer.provide(CliStatusBus.layer),
     Layer.provide(HostEnvironment.layerFrom(baseDir)),

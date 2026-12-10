@@ -140,6 +140,39 @@ const createDreamRuns = Effect.gen(function* () {
   `;
 });
 
+const createScheduledJobs = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`
+    CREATE TABLE scheduled_jobs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      discord_channel_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      prompt TEXT NOT NULL,
+      schedule_kind TEXT NOT NULL CHECK (schedule_kind IN ('cron', 'once')),
+      cron_expr TEXT,
+      run_at TEXT,
+      thread_mode TEXT NOT NULL DEFAULT 'new_thread' CHECK (thread_mode IN ('new_thread', 'channel')),
+      model_override TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+      next_run_at TEXT,
+      last_run_at TEXT,
+      last_status TEXT CHECK (last_status IN ('running', 'completed', 'failed', 'interrupted')),
+      last_error TEXT,
+      active_message_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    )
+  `;
+  yield* sql`
+    CREATE INDEX scheduled_jobs_due ON scheduled_jobs (next_run_at) WHERE enabled = 1
+  `;
+  yield* sql`
+    CREATE INDEX scheduled_jobs_active_message ON scheduled_jobs (active_message_id)
+    WHERE active_message_id IS NOT NULL
+  `;
+});
+
 export const runGatewayMigrations = SqliteMigrator.run({
   loader: SqliteMigrator.fromRecord({
     "0001_create_sessions_and_messages": createSessionsAndMessages,
@@ -147,5 +180,6 @@ export const runGatewayMigrations = SqliteMigrator.run({
     "0003_add_catchup_cursor": addCatchupCursor,
     "0004_add_source_channel_id": addSourceChannelId,
     "0005_create_dream_runs": createDreamRuns,
+    "0006_create_scheduled_jobs": createScheduledJobs,
   }),
 });

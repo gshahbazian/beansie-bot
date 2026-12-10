@@ -1,6 +1,24 @@
-import { ChannelType, channelMention, messageLink, SlashCommandBuilder } from "discord.js";
-import { Array, Context, DateTime, Duration, Effect, Layer, Match, Option, Schema } from "effect";
-import type { SlashCommandStringOption } from "discord.js";
+import {
+  ChannelType,
+  channelMention,
+  messageLink,
+  SlashCommandBuilder,
+  time,
+  TimestampStyles,
+} from "discord.js";
+import {
+  Array,
+  Context,
+  DateTime,
+  Duration,
+  Effect,
+  Layer,
+  Match,
+  Option,
+  Result,
+  Schema,
+} from "effect";
+import type { SlashCommandStringOption, SlashCommandSubcommandBuilder } from "discord.js";
 
 import { AppConfig } from "../config.ts";
 import { DiscordId } from "../discord-id.ts";
@@ -15,6 +33,7 @@ import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
 import { Transcripts } from "../storage/transcripts.ts";
 import { launchConflict, T3_NOT_CONFIGURED, T3CodeService } from "../t3/client.ts";
+import { owningChannelId, SchedulerService } from "../watchers/scheduler.ts";
 import { checkInteraction } from "./access.ts";
 import {
   formatErrorNotice,
@@ -28,7 +47,7 @@ import { DiscordRouter } from "./router.ts";
 import { ChannelSessions, STILL_WORKING } from "./sessions.ts";
 import { DiscordTransport, RequestRejected } from "./transport.ts";
 import type { CommittedEntry } from "../runtime/pi-durable.ts";
-import type { ChannelSession } from "../storage/gateway-db.ts";
+import type { ChannelSession, ScheduledJob } from "../storage/gateway-db.ts";
 import type { MessageRecord } from "../storage/message-record.ts";
 import type { TranscriptError } from "../storage/transcripts.ts";
 import type { T3CodeError, T3LaunchResult, T3Project, T3ProjectPage } from "../t3/client.ts";
@@ -100,6 +119,15 @@ const modelOption = (option: SlashCommandStringOption) =>
     .setName("model")
     .setDescription('Model ID, such as "anthropic/claude-opus-5-5"')
     .setAutocomplete(true);
+
+const scheduleIdSubcommand =
+  (name: string, description: string) => (subcommand: SlashCommandSubcommandBuilder) =>
+    subcommand
+      .setName(name)
+      .setDescription(description)
+      .addIntegerOption((option) =>
+        option.setName("id").setDescription("Schedule ID").setMinValue(1).setRequired(true),
+      );
 
 export const COMMAND_DEFINITIONS = [
   new SlashCommandBuilder()
@@ -178,6 +206,16 @@ export const COMMAND_DEFINITIONS = [
     .addSubcommand((subcommand) =>
       subcommand.setName("projects").setDescription("List the projects registered in T3 Code"),
     ),
+  new SlashCommandBuilder()
+    .setName("schedule")
+    .setDescription("Manage this channel's scheduled prompts")
+    .addSubcommand((subcommand) =>
+      subcommand.setName("list").setDescription("List this channel's schedules"),
+    )
+    .addSubcommand(scheduleIdSubcommand("pause", "Pause a schedule"))
+    .addSubcommand(scheduleIdSubcommand("resume", "Resume a paused schedule"))
+    .addSubcommand(scheduleIdSubcommand("delete", "Delete a schedule"))
+    .addSubcommand(scheduleIdSubcommand("run", "Run a schedule right now")),
 ].map((command) => command.toJSON());
 
 const findFork = (binding: Option.Option<ChannelSession>) => {
@@ -273,6 +311,44 @@ const matchesProject = (query: string) => {
     normalizePath(project.path) === path;
 };
 
+const discordTime = (
+  at: DateTime.Utc,
+  style: typeof TimestampStyles.RelativeTime | typeof TimestampStyles.ShortDateTime,
+) => time(Math.floor(DateTime.toEpochMillis(at) / 1000), style);
+
+const scheduleTiming = (job: ScheduledJob) => {
+  if (job.scheduleKind === "cron") {
+    return `cron \`${inlineCode(job.cronExpr ?? "", 100)}\``;
+  }
+  return job.runAt === null
+    ? "once"
+    : `once ${discordTime(job.runAt, TimestampStyles.ShortDateTime)}`;
+};
+
+const scheduleNextRun = (job: ScheduledJob) => {
+  if (job.nextRunAt !== null) {
+    return `next ${discordTime(job.nextRunAt, TimestampStyles.RelativeTime)}`;
+  }
+  return job.enabled ? "no upcoming run" : "paused";
+};
+
+const formatSchedule = (job: ScheduledJob) =>
+  [
+    `• **#${job.id}** ${inlineCode(job.name, 100)}`,
+    scheduleTiming(job),
+    scheduleNextRun(job),
+    job.lastStatus ?? "never run",
+    `\`${inlineCode(job.prompt, 80)}\``,
+  ].join(" · ");
+
+const formatSchedules = (jobs: ReadonlyArray<ScheduledJob>) => {
+  const header = "**Schedules**";
+  if (jobs.length === 0) {
+    return `${header}\nNo schedules in this channel yet. Ask me to add one.`;
+  }
+  return boundedList(header, jobs.map(formatSchedule));
+};
+
 const isPublicReply = ({ name, subcommand }: CommandRequest) =>
   PUBLIC_REPLIES.has(subcommand === null ? name : `${name} ${subcommand}`);
 
@@ -301,6 +377,7 @@ const makeDiscordCommands = Effect.gen(function* () {
   const transcripts = yield* Transcripts;
   const dreams = yield* DreamService;
   const t3 = yield* T3CodeService;
+  const scheduler = yield* SchedulerService;
   const policy = {
     guildId: discord.guildId,
     allowedUserIds: new Set(discord.allowedUserIds),
@@ -801,6 +878,54 @@ const makeDiscordCommands = Effect.gen(function* () {
       Match.orElse(() => Effect.fail(new RequestRejected({ message: "Unknown /t3 subcommand." }))),
     );
 
+  const manageSchedule = Effect.fnUntraced(function* (
+    request: CommandRequest,
+    channelId: string,
+    id: number,
+  ) {
+    switch (request.subcommand) {
+      case "pause": {
+        const job = yield* scheduler.setEnabled(id, false, channelId);
+        return `⏸️ Paused schedule #${job.id}.`;
+      }
+      case "resume": {
+        const job = yield* scheduler.setEnabled(id, true, channelId);
+        return `▶️ Resumed schedule #${job.id}: ${scheduleNextRun(job)}.`;
+      }
+      case "delete": {
+        yield* scheduler.deleteJob(id, channelId);
+        return `🗑️ Deleted schedule #${id}.`;
+      }
+      case "run": {
+        const job = yield* scheduler.runNowForChannel(channelId, id);
+        return `⏰ Started schedule #${job.id}.`;
+      }
+      default:
+        return yield* new RequestRejected({ message: "Unknown /schedule subcommand." });
+    }
+  });
+
+  const runSchedule = Effect.fnUntraced(
+    function* (request: CommandRequest, channel: DiscordChannel) {
+      const owner = owningChannelId(channel);
+      if (Result.isFailure(owner)) {
+        return yield* new RequestRejected({ message: owner.failure });
+      }
+      if (request.subcommand === "list") {
+        yield* request.editReply(formatSchedules(yield* scheduler.listJobs(owner.success)));
+        return;
+      }
+      const id = request.getIntegerOption("id");
+      if (id === null) {
+        return yield* new RequestRejected({ message: "The id option is required." });
+      }
+      yield* request.editReply(yield* manageSchedule(request, owner.success, id));
+    },
+    Effect.catchTag("ScheduleError", ({ message }) =>
+      Effect.fail(new RequestRejected({ message })),
+    ),
+  );
+
   const handlers = new Map<string, CommandHandler>([
     ["fork", forkChannel],
     ["new", startFresh],
@@ -810,6 +935,7 @@ const makeDiscordCommands = Effect.gen(function* () {
     ["dream", runDream],
     ["status", showStatus],
     ["t3", runT3],
+    ["schedule", runSchedule],
   ]);
 
   const runCommand = Effect.fnUntraced(function* (request: CommandRequest) {

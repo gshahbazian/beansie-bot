@@ -18,6 +18,7 @@ import { BackendRouter } from "./runtime/models.ts";
 import { PiDurableService } from "./runtime/pi-durable.ts";
 import { DbError, GatewayDb } from "./storage/gateway-db.ts";
 import { T3CodeService } from "./t3/client.ts";
+import { SchedulerService } from "./watchers/scheduler.ts";
 import type { DiscordHealth } from "./discord/client.ts";
 
 const CHANNEL = "100000000000000010";
@@ -127,6 +128,7 @@ const setupHttp = Effect.fnUntraced(function* () {
   const services = yield* Layer.build(
     Layer.mergeAll(DreamService.layer, FakeDiscordService).pipe(
       Layer.provideMerge(CountedPiDurable),
+      Layer.provideMerge(SchedulerService.layer),
       Layer.provideMerge(
         Layer.mergeAll(
           FaultyGatewayDb,

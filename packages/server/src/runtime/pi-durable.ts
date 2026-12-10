@@ -56,6 +56,7 @@ import type { Scope } from "effect";
 import { AppConfig } from "../config.ts";
 import { memoryExtension } from "../memory/extension.ts";
 import { t3Extension } from "../t3/extension.ts";
+import { schedulerExtension } from "../watchers/scheduler-extension.ts";
 import { errorForLog } from "../logging.ts";
 import { errorCategory, traced } from "../telemetry.ts";
 import { cliExtension } from "./cli-extension.ts";
@@ -437,6 +438,7 @@ const makePiDurable = Effect.fnUntraced(function* (
   registry.install(yield* cliExtension);
   registry.install(yield* memoryExtension);
   registry.install(yield* t3Extension);
+  registry.install(yield* schedulerExtension);
 
   const onReport = (report: Report) => {
     runFork(logReport(report));

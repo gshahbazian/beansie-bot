@@ -108,7 +108,11 @@ const makeChannelSessions = Effect.gen(function* () {
     return { sessionId, modelOverride, defaultProjectPath };
   });
 
-  const bindFresh = (channel: DiscordChannel, session: PreparedSession) =>
+  const bindFresh = (
+    channel: DiscordChannel,
+    session: PreparedSession,
+    kind?: ChannelSession["kind"],
+  ) =>
     db.upsertChannelSession({
       ...session,
       discordChannelId: channel.id,
@@ -116,7 +120,7 @@ const makeChannelSessions = Effect.gen(function* () {
       parentSessionId: null,
       forkEntryId: null,
       sourceChannelId: null,
-      kind: channel.type === ChannelType.GuildText ? "channel" : "fresh",
+      kind: kind ?? (channel.type === ChannelType.GuildText ? "channel" : "fresh"),
     });
 
   const prepareFork = Effect.fnUntraced(function* (source: MessageRecord) {
@@ -234,6 +238,7 @@ export class ChannelSessions extends Context.Service<
     readonly bindFresh: (
       channel: DiscordChannel,
       session: PreparedSession,
+      kind?: ChannelSession["kind"],
     ) => Effect.Effect<ChannelSession, DbError>;
     readonly prepareFork: (source: MessageRecord) => Effect.Effect<PreparedFork, SessionError>;
     readonly bindFork: (

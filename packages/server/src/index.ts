@@ -19,6 +19,7 @@ import { GatewayDb } from "./storage/gateway-db.ts";
 import { Transcripts } from "./storage/transcripts.ts";
 import { T3CodeService } from "./t3/client.ts";
 import { TelemetryLayer } from "./telemetry.ts";
+import { SchedulerService } from "./watchers/scheduler.ts";
 
 const NodeServerLive = Layer.unwrap(
   Effect.gen(function* () {
@@ -31,6 +32,7 @@ const StorageLive = Layer.mergeAll(GatewayDb.layer, Transcripts.layer);
 
 const RuntimeLive = DreamService.layer.pipe(
   Layer.provideMerge(PiDurableService.layer),
+  Layer.provideMerge(SchedulerService.layer),
   Layer.provideMerge(
     Layer.mergeAll(BackendRouter.layer, MemoryStore.layer, T3CodeService.layer, StorageLive),
   ),

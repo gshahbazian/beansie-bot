@@ -77,7 +77,7 @@ describe("offline catch-up", () => {
           discordChannelId: general.id,
           sessionId: binding?.sessionId ?? "",
         });
-        yield* db.completeTurn(failed.id);
+        yield* db.completeTurn(failed.id, "failed");
 
         yield* recoverTurns;
         yield* waitUntil(() => pending.reactions.has("✅"));

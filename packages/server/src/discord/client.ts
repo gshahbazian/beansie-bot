@@ -320,10 +320,13 @@ const shardHealth = (client: Client) => {
 
 const toCommandRequest = (interaction: ChatInputCommandInteraction): CommandRequest => ({
   name: interaction.commandName,
+  subcommand: interaction.options.getSubcommand(false),
   guildId: interaction.guildId,
   userId: interaction.user.id,
   channelId: interaction.channelId,
   getOption: (name) => interaction.options.getString(name),
+  getIntegerOption: (name) => interaction.options.getInteger(name),
+  getBooleanOption: (name) => interaction.options.getBoolean(name),
   replyPrivately: (content) =>
     request("reply", () => interaction.reply({ content, flags: MessageFlags.Ephemeral })).pipe(
       Effect.asVoid,

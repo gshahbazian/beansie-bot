@@ -16,6 +16,7 @@ import { HostEnvironment } from "../runtime/host-env.ts";
 import { BackendRouter } from "../runtime/models.ts";
 import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
+import { T3CodeService } from "../t3/client.ts";
 import { MemoryStore } from "./store.ts";
 
 const GENERAL = "200000000000000001";
@@ -33,7 +34,12 @@ const setup = Effect.fnUntraced(function* () {
   models.setProvider(faux.provider);
   const layer = PiDurableService.layer.pipe(
     Layer.provideMerge(
-      Layer.mergeAll(BackendRouter.layerModels(models), GatewayDb.layer, MemoryStore.layer),
+      Layer.mergeAll(
+        BackendRouter.layerModels(models),
+        GatewayDb.layer,
+        MemoryStore.layer,
+        T3CodeService.layer,
+      ),
     ),
     Layer.provide(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layerFrom(baseDir))),
     Layer.provide(AppConfig.layerFrom(baseDir, "config.yaml")),

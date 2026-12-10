@@ -1,0 +1,1 @@
+Show a T3 Code thread's current status, branch, worktree, pending questions, and its latest messages. Use it when the user asks how a T3 thread is going. Long messages may be cut off, and the oldest messages are dropped first when the result is large.

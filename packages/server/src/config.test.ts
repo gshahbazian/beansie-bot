@@ -43,6 +43,7 @@ describe("AppConfig", () => {
         channels: {},
       },
       dream: { schedule: "0 3 * * *" },
+      t3: { mcpUrl: undefined, mcpToken: undefined },
     });
   });
 
@@ -66,6 +67,8 @@ models:
           DISCORD_BOT_TOKEN: "env-token",
           DISCORD_ALERTS_CHANNEL_ID: "555555555555555555",
           ALLOWED_USER_IDS: ENV_USERS.join(", "),
+          T3_MCP_URL: "http://127.0.0.1:3773/mcp",
+          T3_MCP_TOKEN: "t3-token",
         },
       }),
     );
@@ -83,7 +86,9 @@ models:
         default: "google/gemini-4-neon",
         channels: { coding: "anthropic/claude-opus-5-5" },
       },
+      t3: { mcpUrl: "http://127.0.0.1:3773/mcp" },
     });
+    expect(config.t3.mcpToken && Redacted.value(config.t3.mcpToken)).toBe("t3-token");
     expect(config.discord.botToken && Redacted.value(config.discord.botToken)).toBe("env-token");
   });
 
@@ -102,7 +107,7 @@ models:
     const error = await Effect.runPromise(
       Effect.flip(
         load({
-          yaml: `port: 99999\ndiscord:\n  allowedUserIds: [${FILE_USER}]\n  allowedUsers: []`,
+          yaml: `port: 99999\ndiscord:\n  allowedUserIds: [${FILE_USER}]\n  allowedUsers: []\nt3:\n  mcpUrl: "ftp://t3.local/mcp"`,
         }),
       ),
     );
@@ -112,6 +117,7 @@ models:
     expect(error.message).toContain('["port"]');
     expect(error.message).toContain('["allowedUserIds"][0]');
     expect(error.message).toContain('["allowedUsers"]');
+    expect(error.message).toContain('["mcpUrl"]');
 
     const syntaxError = await Effect.runPromise(
       Effect.flip(load({ yaml: "port: 5000\nport: 6000\n" })),

@@ -17,6 +17,7 @@ import { HostEnvironment } from "./runtime/host-env.ts";
 import { BackendRouter } from "./runtime/models.ts";
 import { PiDurableService } from "./runtime/pi-durable.ts";
 import { DbError, GatewayDb } from "./storage/gateway-db.ts";
+import { T3CodeService } from "./t3/client.ts";
 import type { DiscordHealth } from "./discord/client.ts";
 
 const CHANNEL = "100000000000000010";
@@ -127,7 +128,12 @@ const setupHttp = Effect.fnUntraced(function* () {
     Layer.mergeAll(DreamService.layer, FakeDiscordService).pipe(
       Layer.provideMerge(CountedPiDurable),
       Layer.provideMerge(
-        Layer.mergeAll(FaultyGatewayDb, MemoryStore.layer, BackendRouter.layerModels(models)),
+        Layer.mergeAll(
+          FaultyGatewayDb,
+          MemoryStore.layer,
+          T3CodeService.layer,
+          BackendRouter.layerModels(models),
+        ),
       ),
       Layer.provide(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layerFrom(baseDir))),
       Layer.provide(AppConfig.layerFrom(baseDir, "config.yaml")),

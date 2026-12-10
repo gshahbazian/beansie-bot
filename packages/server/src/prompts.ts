@@ -16,6 +16,11 @@ export const PROMPT_FILES = {
   "memory/short-term-intro": "memory/short-term-intro.md",
   "tools/note-short-term": "tools/note-short-term.md",
   "tools/search-history": "tools/search-history.md",
+  "tools/t3-projects": "tools/t3-projects.md",
+  "tools/t3-start": "tools/t3-start.md",
+  "tools/t3-send": "tools/t3-send.md",
+  "tools/t3-show": "tools/t3-show.md",
+  "tools/t3-stop": "tools/t3-stop.md",
 } as const;
 
 export type PromptId = keyof typeof PROMPT_FILES;

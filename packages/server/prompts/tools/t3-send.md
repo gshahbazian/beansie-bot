@@ -1,0 +1,1 @@
+Send a follow-up message to an existing T3 Code thread. The default mode "auto" starts an idle thread, steers a running turn, or queues. Use "queue" for a new turn after the current one, "steer" for a mid-turn update, or "restart" to interrupt and restart. Use it only when the user asks you to steer or reply to a T3 thread.

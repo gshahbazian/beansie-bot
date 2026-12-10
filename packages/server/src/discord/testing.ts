@@ -13,6 +13,7 @@ import { BackendRouter } from "../runtime/models.ts";
 import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
 import { Transcripts } from "../storage/transcripts.ts";
+import { T3CodeService } from "../t3/client.ts";
 import { DiscordCommands } from "./commands.ts";
 import { DiscordRouter } from "./router.ts";
 import { ChannelSessions } from "./sessions.ts";
@@ -226,7 +227,7 @@ export class FakeDiscord {
   });
 }
 
-export const setupDiscord = Effect.fnUntraced(function* () {
+export const setupDiscord = Effect.fnUntraced(function* (env: Record<string, string> = {}) {
   const fs = yield* FileSystem.FileSystem;
   const baseDir = yield* fs.makeTempDirectoryScoped();
   yield* fs.writeFileString(
@@ -258,40 +259,63 @@ models:
     Layer.provideMerge(discord.layer),
     Layer.provideMerge(DreamService.layer),
     Layer.provideMerge(PiDurableService.layer),
-    Layer.provideMerge(Layer.mergeAll(GatewayDb.layer, Transcripts.layer, MemoryStore.layer)),
+    Layer.provideMerge(
+      Layer.mergeAll(GatewayDb.layer, Transcripts.layer, MemoryStore.layer, T3CodeService.layer),
+    ),
     Layer.provideMerge(BackendRouter.layerModels(models)),
     Layer.provideMerge(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layerFrom(baseDir))),
     Layer.provide(AppConfig.layerFrom(baseDir, "config.yaml")),
-    Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord({}))),
+    Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),
   );
   return { baseDir, discord, faux, layer };
 });
 
-export const runCommand = Effect.fnUntraced(function* (
+export const runVisibleCommand = Effect.fnUntraced(function* (
   channel: DiscordChannel,
   name: string,
   options: Readonly<Record<string, string>> = {},
   userId: string = OWNER,
 ) {
   const commands = yield* DiscordCommands;
+  const [command = name, subcommand = null] = name.split(" ");
   const replies: Array<string> = [];
+  let ephemeral: boolean | undefined;
   const addReply = (content: string) =>
     Effect.sync(() => {
       replies.push(content);
     });
   const request: CommandRequest = {
-    name,
+    name: command,
+    subcommand,
     guildId: GUILD,
     userId,
     channelId: channel.id,
     getOption: (option) => options[option] ?? null,
+    getIntegerOption: (option) => {
+      const value = options[option];
+      return value === undefined ? null : Number.parseInt(value, 10);
+    },
+    getBooleanOption: (option) => {
+      const value = options[option];
+      return value === undefined ? null : value === "true";
+    },
     replyPrivately: addReply,
-    deferReply: () => Effect.void,
+    deferReply: (defer) =>
+      Effect.sync(() => {
+        ephemeral = defer.ephemeral;
+      }),
     editReply: addReply,
   };
   yield* commands.handleCommand(request);
-  return replies.join("\n");
+  return { reply: replies.join("\n"), ephemeral };
 });
+
+export const runCommand = (
+  channel: DiscordChannel,
+  name: string,
+  options: Readonly<Record<string, string>> = {},
+  userId: string = OWNER,
+) => runVisibleCommand(channel, name, options, userId).pipe(Effect.map(({ reply }) => reply));
 
 export const waitUntil = (isReady: () => boolean) =>
   Effect.sync(isReady).pipe(

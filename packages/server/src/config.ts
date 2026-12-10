@@ -75,6 +75,26 @@ const DreamConfig = Schema.Struct({
   ),
 });
 
+const isHttpUrl = (value: string) => {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+};
+
+const McpUrl = Schema.NonEmptyString.check(
+  Schema.makeFilter((value: string) => isHttpUrl(value) || "Expected an http:// or https:// URL"),
+);
+
+const T3Token = Schema.RedactedFromValue(Schema.NonEmptyString, { label: "t3.mcpToken" });
+
+const T3Config = Schema.Struct({
+  mcpUrl: Schema.optional(McpUrl),
+  mcpToken: Schema.optional(T3Token),
+});
+
 const ConfigFile = Schema.Struct({
   host: Schema.NonEmptyString.pipe(Schema.withDecodingDefault(Effect.succeed("127.0.0.1"))),
   port: Schema.Port.pipe(Schema.withDecodingDefault(Effect.succeed(4242))),
@@ -82,6 +102,7 @@ const ConfigFile = Schema.Struct({
   discord: Schema.NullOr(DiscordConfig).pipe(Schema.withDecodingDefault(emptySection)),
   models: Schema.NullOr(ModelsConfig).pipe(Schema.withDecodingDefault(emptySection)),
   dream: Schema.NullOr(DreamConfig).pipe(Schema.withDecodingDefault(emptySection)),
+  t3: Schema.NullOr(T3Config).pipe(Schema.withDecodingDefault(emptySection)),
 });
 
 interface NormalizedConfigFile {
@@ -102,6 +123,10 @@ interface NormalizedConfigFile {
   };
   readonly dream: {
     readonly schedule: string | null;
+  };
+  readonly t3: {
+    readonly mcpUrl: string | undefined;
+    readonly mcpToken: (typeof T3Token)["Type"] | undefined;
   };
 }
 
@@ -161,6 +186,10 @@ const normalizeConfigFile = (raw: typeof ConfigFile.Type): NormalizedConfigFile 
   dream: {
     schedule: raw.dream === null ? DEFAULT_DREAM_SCHEDULE : raw.dream.schedule,
   },
+  t3: {
+    mcpUrl: raw.t3?.mcpUrl,
+    mcpToken: raw.t3?.mcpToken,
+  },
 });
 
 const parseConfigFile = (file: string, source: string) =>
@@ -219,6 +248,10 @@ const envOverlay = (file: NormalizedConfigFile) =>
     }),
     models: Config.succeed(file.models),
     dream: Config.succeed(file.dream),
+    t3: Config.all({
+      mcpUrl: Config.schema(McpUrl, "T3_MCP_URL").pipe(Config.withDefault(file.t3.mcpUrl)),
+      mcpToken: Config.schema(T3Token, "T3_MCP_TOKEN").pipe(Config.withDefault(file.t3.mcpToken)),
+    }),
   });
 
 const loadConfig = Effect.fnUntraced(function* (baseDir: string, defaultConfigFile: string) {

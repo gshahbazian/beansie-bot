@@ -17,6 +17,7 @@ import { BackendRouter } from "./runtime/models.ts";
 import { PiDurableService } from "./runtime/pi-durable.ts";
 import { GatewayDb } from "./storage/gateway-db.ts";
 import { Transcripts } from "./storage/transcripts.ts";
+import { T3CodeService } from "./t3/client.ts";
 import { TelemetryLayer } from "./telemetry.ts";
 
 const NodeServerLive = Layer.unwrap(
@@ -30,7 +31,9 @@ const StorageLive = Layer.mergeAll(GatewayDb.layer, Transcripts.layer);
 
 const RuntimeLive = DreamService.layer.pipe(
   Layer.provideMerge(PiDurableService.layer),
-  Layer.provideMerge(Layer.mergeAll(BackendRouter.layer, MemoryStore.layer, StorageLive)),
+  Layer.provideMerge(
+    Layer.mergeAll(BackendRouter.layer, MemoryStore.layer, T3CodeService.layer, StorageLive),
+  ),
   Layer.provideMerge(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layer)),
 );
 

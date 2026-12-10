@@ -14,6 +14,7 @@ import { BackendRouter, formatModelId } from "../runtime/models.ts";
 import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
 import { Transcripts } from "../storage/transcripts.ts";
+import { launchConflict, T3_NOT_CONFIGURED, T3CodeService } from "../t3/client.ts";
 import { checkInteraction } from "./access.ts";
 import {
   formatErrorNotice,
@@ -21,6 +22,7 @@ import {
   formatThreadName,
   MAX_MESSAGE_LENGTH,
   MAX_THREAD_NAME_LENGTH,
+  truncate,
 } from "./format.ts";
 import { DiscordRouter } from "./router.ts";
 import { ChannelSessions, STILL_WORKING } from "./sessions.ts";
@@ -29,6 +31,7 @@ import type { CommittedEntry } from "../runtime/pi-durable.ts";
 import type { ChannelSession } from "../storage/gateway-db.ts";
 import type { MessageRecord } from "../storage/message-record.ts";
 import type { TranscriptError } from "../storage/transcripts.ts";
+import type { T3CodeError, T3LaunchResult, T3Project, T3ProjectPage } from "../t3/client.ts";
 import type { PreparedFork, SessionError } from "./sessions.ts";
 import type { DiscordChannel, DiscordError } from "./transport.ts";
 
@@ -44,7 +47,10 @@ const SUMMARIZE_SYSTEM_PROMPT = getPrompt("summarize/system");
 const SUMMARIZE_INSTRUCTIONS = getPrompt("summarize/instructions");
 
 const MAX_SUMMARIZE_CHARS = 80_000;
-const PUBLIC_COMMANDS = new Set(["new", "model"]);
+const PUBLIC_REPLIES = new Set(["new", "model", "t3 start"]);
+const MAX_T3_TITLE_LENGTH = 100;
+const T3_PROJECT_PAGE_SIZE = 100;
+const MAX_T3_PROJECT_PAGES = 100;
 
 const isDiscordId = Schema.is(DiscordId);
 
@@ -53,10 +59,13 @@ const extractCommittedSummary = (entryText: string, prefix: string) =>
 
 export interface CommandRequest {
   readonly name: string;
+  readonly subcommand: string | null;
   readonly guildId: string | null;
   readonly userId: string;
   readonly channelId: string;
   readonly getOption: (name: string) => string | null;
+  readonly getIntegerOption: (name: string) => number | null;
+  readonly getBooleanOption: (name: string) => boolean | null;
   readonly replyPrivately: (content: string) => Effect.Effect<void, DiscordError>;
   readonly deferReply: (options: {
     readonly ephemeral: boolean;
@@ -67,7 +76,10 @@ export interface CommandRequest {
 type CommandHandler = (
   request: CommandRequest,
   channel: DiscordChannel,
-) => Effect.Effect<void, SessionError | DiscordError | RequestRejected | TranscriptError>;
+) => Effect.Effect<
+  void,
+  SessionError | DiscordError | RequestRejected | TranscriptError | T3CodeError
+>;
 
 export interface AutocompleteRequest {
   readonly commandName: string;
@@ -127,6 +139,45 @@ export const COMMAND_DEFINITIONS = [
   new SlashCommandBuilder()
     .setName("status")
     .setDescription("Show the session, model, and connection status"),
+  new SlashCommandBuilder()
+    .setName("t3")
+    .setDescription("Hand work off to T3 Code")
+    .addSubcommand((subcommand) =>
+      subcommand
+        .setName("start")
+        .setDescription("Start a T3 Code thread and link to it")
+        .addStringOption((option) =>
+          option
+            .setName("title")
+            .setDescription("Thread title")
+            .setMaxLength(MAX_T3_TITLE_LENGTH)
+            .setRequired(true),
+        )
+        .addStringOption((option) =>
+          option.setName("message").setDescription("Task for the T3 Code agent").setRequired(true),
+        )
+        .addStringOption((option) =>
+          option
+            .setName("project")
+            .setDescription("Project ID, name, or path (defaults to this channel's project)"),
+        )
+        .addBooleanOption((option) =>
+          option.setName("scratch").setDescription("Start in a new scratch folder with no project"),
+        )
+        .addStringOption((option) =>
+          option
+            .setName("worktree")
+            .setDescription(
+              "Branch, tag, or commit to base a new worktree on, such as origin/main",
+            ),
+        )
+        .addStringOption((option) =>
+          option.setName("branch").setDescription("Branch name for the new worktree"),
+        ),
+    )
+    .addSubcommand((subcommand) =>
+      subcommand.setName("projects").setDescription("List the projects registered in T3 Code"),
+    ),
 ].map((command) => command.toJSON());
 
 const findFork = (binding: Option.Option<ChannelSession>) => {
@@ -144,6 +195,100 @@ const findFork = (binding: Option.Option<ChannelSession>) => {
   return Option.some({ sessionId, parentSessionId, forkEntryId, destChannelId });
 };
 
+const t3LinkText = (title: string) =>
+  truncate(
+    title
+      .replaceAll(/[[\]`]/gu, "")
+      .replaceAll(/\s+/gu, " ")
+      .trim(),
+    MAX_T3_TITLE_LENGTH,
+  ) || "Untitled thread";
+
+const inlineCode = (value: string, maxLength: number) =>
+  truncate(value.replaceAll("`", "'").replaceAll(/\s+/gu, " ").trim(), maxLength);
+
+const t3Link = (title: string, link: string) => {
+  if (/^https?:\/\//iu.test(link)) {
+    return `[${t3LinkText(title)}](<${link}>)`;
+  }
+  return `**${t3LinkText(title)}**\n\`${inlineCode(link, 500)}\``;
+};
+
+const moreTail = (remaining: number, hasMore: boolean) => {
+  if (remaining > 0) {
+    return hasMore ? `\n…and ${remaining}+ more` : `\n…and ${remaining} more`;
+  }
+  return hasMore ? "\n…and more" : "";
+};
+
+const boundedList = (header: string, lines: ReadonlyArray<string>, hasMore = false) => {
+  let reply = header;
+  for (const [index, line] of lines.entries()) {
+    const remaining = lines.length - index;
+    const next = `${reply}\n${line}`;
+    const withMore = `${next}${moreTail(remaining - 1, hasMore)}`;
+    if (withMore.length > MAX_MESSAGE_LENGTH) {
+      return `${reply}${moreTail(remaining, hasMore)}`;
+    }
+    reply = next;
+  }
+  return `${reply}${moreTail(0, hasMore)}`;
+};
+
+const formatT3Started = ({ threadId, title, link }: T3LaunchResult, branch: string | undefined) =>
+  truncate(
+    [
+      `🚀 Started T3 thread ${t3Link(title, link)}`,
+      ...(branch === undefined ? [] : [`**Branch:** \`${inlineCode(branch, 200)}\``]),
+      `**Thread:** \`${inlineCode(threadId, 200)}\``,
+    ].join("\n"),
+    MAX_MESSAGE_LENGTH,
+  );
+
+const formatT3Project = ({ projectId, name, path }: T3Project) =>
+  `• **${t3LinkText(name)}** · \`${inlineCode(path, 300)}\` · \`${inlineCode(projectId, 100)}\``;
+
+const formatT3Projects = ({
+  projects,
+  hasMore,
+}: {
+  readonly projects: ReadonlyArray<T3Project>;
+  readonly hasMore: boolean;
+}) => {
+  const header = "**T3 Code projects**";
+  if (projects.length === 0) {
+    return `${header}\nNo projects are registered in T3 Code yet.`;
+  }
+  return boundedList(header, projects.map(formatT3Project), hasMore);
+};
+
+const normalizePath = (path: string) => (path.length > 1 ? path.replace(/\/+$/u, "") : path);
+
+const matchesProject = (query: string) => {
+  const name = query.toLowerCase();
+  const path = normalizePath(query);
+  return (project: T3Project) =>
+    project.projectId === query ||
+    project.name.toLowerCase() === name ||
+    normalizePath(project.path) === path;
+};
+
+const isPublicReply = ({ name, subcommand }: CommandRequest) =>
+  PUBLIC_REPLIES.has(subcommand === null ? name : `${name} ${subcommand}`);
+
+const requireOption = (request: CommandRequest, name: string) => {
+  const value = request.getOption(name)?.trim() ?? "";
+  if (value === "") {
+    return Effect.fail(new RequestRejected({ message: `The ${name} option is required.` }));
+  }
+  return Effect.succeed(value);
+};
+
+const optionalOption = (request: CommandRequest, name: string) => {
+  const value = request.getOption(name)?.trim() ?? "";
+  return value === "" ? undefined : value;
+};
+
 const makeDiscordCommands = Effect.gen(function* () {
   const { discord } = yield* AppConfig;
   const { defaultCwd } = yield* HostEnvironment;
@@ -155,6 +300,7 @@ const makeDiscordCommands = Effect.gen(function* () {
   const transport = yield* DiscordTransport;
   const transcripts = yield* Transcripts;
   const dreams = yield* DreamService;
+  const t3 = yield* T3CodeService;
   const policy = {
     guildId: discord.guildId,
     allowedUserIds: new Set(discord.allowedUserIds),
@@ -533,6 +679,128 @@ const makeDiscordCommands = Effect.gen(function* () {
     yield* request.editReply(formatDreamReply(result));
   });
 
+  const channelProjectPath = Effect.fnUntraced(function* (channel: DiscordChannel) {
+    for (const channelId of [channel.id, channel.parent?.id]) {
+      if (channelId === undefined) {
+        continue;
+      }
+      const binding = yield* db.getChannelSession(channelId);
+      if (Option.isSome(binding) && binding.value.defaultProjectPath !== null) {
+        return binding.value.defaultProjectPath;
+      }
+    }
+    return null;
+  });
+
+  const listAllProjects = Effect.fnUntraced(function* () {
+    const projects: Array<T3Project> = [];
+    const seen = new Set<number>();
+    let cursor: number | null = 0;
+    for (
+      let page = 0;
+      cursor !== null && !seen.has(cursor) && page < MAX_T3_PROJECT_PAGES;
+      page += 1
+    ) {
+      seen.add(cursor);
+      const result: T3ProjectPage = yield* t3.listProjects({ limit: T3_PROJECT_PAGE_SIZE, cursor });
+      projects.push(...result.projects);
+      cursor = result.nextCursor;
+    }
+    return { projects, hasMore: cursor !== null && !seen.has(cursor) };
+  });
+
+  const findProject = Effect.fnUntraced(function* (query: string) {
+    const { projects, hasMore } = yield* listAllProjects();
+    const exact = projects.find(({ projectId }) => projectId === query);
+    if (exact !== undefined) {
+      return exact.projectId;
+    }
+    if (hasMore) {
+      return yield* new RequestRejected({
+        message: `Too many T3 Code projects to resolve \`${inlineCode(query, 200)}\` reliably. Pass an exact project ID from T3 Code.`,
+      });
+    }
+    const matches = projects.filter(matchesProject(query));
+    const [match] = matches;
+    if (match === undefined) {
+      return yield* new RequestRejected({
+        message: `No T3 Code project matches \`${inlineCode(query, 200)}\`. See /t3 projects.`,
+      });
+    }
+    if (matches.length > 1) {
+      return yield* new RequestRejected({
+        message: boundedList(
+          `\`${inlineCode(query, 200)}\` matches more than one T3 Code project. Pass a project ID:`,
+          matches.map(formatT3Project),
+        ),
+      });
+    }
+    return match.projectId;
+  });
+
+  const resolveProjectId = Effect.fnUntraced(function* (
+    request: CommandRequest,
+    channel: DiscordChannel,
+  ) {
+    const project = optionalOption(request, "project");
+    if (project !== undefined) {
+      return yield* findProject(project);
+    }
+    if (request.getBooleanOption("scratch") === true) {
+      return undefined;
+    }
+    const defaultPath = yield* channelProjectPath(channel);
+    if (defaultPath === null) {
+      return yield* new RequestRejected({
+        message: "Pass a project (see /t3 projects), or scratch:True for a project-free thread.",
+      });
+    }
+    return yield* findProject(defaultPath);
+  });
+
+  const startT3Thread = Effect.fnUntraced(function* (
+    request: CommandRequest,
+    channel: DiscordChannel,
+  ) {
+    const title = yield* requireOption(request, "title");
+    const message = yield* requireOption(request, "message");
+    const scratch = request.getBooleanOption("scratch") === true ? true : undefined;
+    const worktree = optionalOption(request, "worktree");
+    const branch = optionalOption(request, "branch");
+    const conflict = launchConflict({
+      projectId: optionalOption(request, "project"),
+      scratch,
+      worktree,
+      branch,
+    });
+    if (conflict !== undefined) {
+      return yield* new RequestRejected({ message: conflict });
+    }
+    const launched = yield* t3.launchThread({
+      projectId: yield* resolveProjectId(request, channel),
+      scratch,
+      title,
+      message,
+      worktree,
+      branch,
+    });
+    yield* request.editReply(formatT3Started(launched, branch));
+  });
+
+  const listT3Projects = Effect.fnUntraced(function* (request: CommandRequest) {
+    yield* request.editReply(formatT3Projects(yield* listAllProjects()));
+  });
+
+  const runT3 = (request: CommandRequest, channel: DiscordChannel) =>
+    Match.value(t3.enabled ? request.subcommand : "disabled").pipe(
+      Match.when("disabled", () =>
+        Effect.fail(new RequestRejected({ message: T3_NOT_CONFIGURED })),
+      ),
+      Match.when("start", () => startT3Thread(request, channel)),
+      Match.when("projects", () => listT3Projects(request)),
+      Match.orElse(() => Effect.fail(new RequestRejected({ message: "Unknown /t3 subcommand." }))),
+    );
+
   const handlers = new Map<string, CommandHandler>([
     ["fork", forkChannel],
     ["new", startFresh],
@@ -541,6 +809,7 @@ const makeDiscordCommands = Effect.gen(function* () {
     ["summarize", summarizeFork],
     ["dream", runDream],
     ["status", showStatus],
+    ["t3", runT3],
   ]);
 
   const runCommand = Effect.fnUntraced(function* (request: CommandRequest) {
@@ -554,7 +823,7 @@ const makeDiscordCommands = Effect.gen(function* () {
       return;
     }
 
-    yield* request.deferReply({ ephemeral: !PUBLIC_COMMANDS.has(request.name) });
+    yield* request.deferReply({ ephemeral: !isPublicReply(request) });
     yield* transport.fetchChannel(request.channelId).pipe(
       Effect.flatMap((channel) => handler(request, channel)),
       Effect.catchTag("RequestRejected", ({ message }) => request.editReply(message)),

@@ -70,7 +70,7 @@ const safeCut = (text: string, length: number) => {
   return splitsSurrogatePair ? length - 1 : length;
 };
 
-const truncate = (text: string, length: number) =>
+export const truncate = (text: string, length: number) =>
   text.length <= length ? text : text.slice(0, safeCut(text, length));
 
 const findCut = (text: string, budget: number) => {

@@ -24,6 +24,7 @@ import { BackendRouter } from "../runtime/models.ts";
 import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb, gatewaySqlLayer } from "../storage/gateway-db.ts";
 import { Transcripts } from "../storage/transcripts.ts";
+import { T3CodeService } from "../t3/client.ts";
 import {
   DreamAlreadyRunningError,
   DreamError,
@@ -91,7 +92,9 @@ models:
 
   const layer = DreamService.layer.pipe(
     Layer.provideMerge(PiDurableService.layer),
-    Layer.provideMerge(Layer.mergeAll(GatewayDb.layer, Transcripts.layer, MemoryStore.layer)),
+    Layer.provideMerge(
+      Layer.mergeAll(GatewayDb.layer, Transcripts.layer, MemoryStore.layer, T3CodeService.layer),
+    ),
     Layer.provideMerge(BackendRouter.layerModels(models)),
     Layer.provideMerge(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layerFrom(baseDir))),
     Layer.provideMerge(AppConfig.layerFrom(baseDir, "config.yaml")),

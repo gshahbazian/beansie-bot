@@ -4,6 +4,7 @@ import { Effect, Layer } from "effect";
 import { HttpRouter } from "effect/http";
 
 import { AlertsService } from "./alerts.ts";
+import { BrowseService } from "./browse/client.ts";
 import { AppConfig } from "./config.ts";
 import { DiscordService } from "./discord/client.ts";
 import { SessionsSseRouteLayer } from "./http-sse.ts";
@@ -34,7 +35,13 @@ const RuntimeLive = DreamService.layer.pipe(
   Layer.provideMerge(PiDurableService.layer),
   Layer.provideMerge(SchedulerService.layer),
   Layer.provideMerge(
-    Layer.mergeAll(BackendRouter.layer, MemoryStore.layer, T3CodeService.layer, StorageLive),
+    Layer.mergeAll(
+      BackendRouter.layer,
+      MemoryStore.layer,
+      T3CodeService.layer,
+      BrowseService.layer,
+      StorageLive,
+    ),
   ),
   Layer.provideMerge(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layer)),
 );

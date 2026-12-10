@@ -1,0 +1,1 @@
+List the tools OpenCode Browse offers for driving the user's real, logged-in browser, with each tool's name, description, and input schema. Call it before the first browse_call in a conversation so you pass the exact tool name and arguments instead of guessing.

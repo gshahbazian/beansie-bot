@@ -6,7 +6,7 @@
 # Environment variables override this file:
 #   HOST, PORT, DATA_DIR, DISCORD_BOT_TOKEN, DISCORD_GUILD_ID, DISCORD_ALERTS_CHANNEL_ID,
 #   DISCORD_DREAM_LOG_CHANNEL_ID, ALLOWED_USER_IDS (comma-separated),
-#   T3_MCP_URL, T3_MCP_TOKEN
+#   T3_MCP_URL, T3_MCP_TOKEN, BROWSE_COMMAND, HEARTBEAT_URL
 #
 # CONFIG_PATH loads a different file. Relative paths resolve from the repository root.
 
@@ -61,3 +61,19 @@ t3:
 
   # Prefer the T3_MCP_TOKEN environment variable. Sent as "Authorization: Bearer <token>".
   # mcpToken: "your-t3-token"
+
+# OpenCode Browse over MCP stdio, so the agent can drive your logged-in browser. Without command,
+# the browse_tools and browse_call tools are disabled.
+browse:
+  # Path to the browse binary, or a bare command found on PATH.
+  # command: "~/.local/bin/browse"
+
+  # Arguments that start Browse's MCP server.
+  args: ["mcp"]
+
+  # Default per-call timeout in seconds (1-300). Leaves room for login and 2FA handoffs.
+  timeoutSeconds: 60
+
+# Uptime monitor URL requested every 5 minutes while Discord is connected, so an outside service
+# alerts you when the pings stop. Prefer the HEARTBEAT_URL environment variable.
+# heartbeatUrl: "https://hc-ping.com/your-check-id"

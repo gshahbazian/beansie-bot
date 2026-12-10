@@ -10,6 +10,7 @@ import {
   Layer,
   Option,
   Path,
+  Redacted,
   Result,
   Schema,
 } from "effect";
@@ -95,6 +96,23 @@ const T3Config = Schema.Struct({
   mcpToken: Schema.optional(T3Token),
 });
 
+const HeartbeatUrl = Schema.RedactedFromValue(Schema.NonEmptyString, { label: "heartbeatUrl" });
+
+const DEFAULT_BROWSE_ARGS = ["mcp"];
+const DEFAULT_BROWSE_TIMEOUT_SECONDS = 60;
+
+const BrowseTimeoutSeconds = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 300 }));
+
+const BrowseConfig = Schema.Struct({
+  command: Schema.optional(Schema.NonEmptyString),
+  args: Schema.NullOr(Schema.Array(Schema.NonEmptyString)).pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_BROWSE_ARGS)),
+  ),
+  timeoutSeconds: BrowseTimeoutSeconds.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_BROWSE_TIMEOUT_SECONDS)),
+  ),
+});
+
 const ConfigFile = Schema.Struct({
   host: Schema.NonEmptyString.pipe(Schema.withDecodingDefault(Effect.succeed("127.0.0.1"))),
   port: Schema.Port.pipe(Schema.withDecodingDefault(Effect.succeed(4242))),
@@ -103,6 +121,8 @@ const ConfigFile = Schema.Struct({
   models: Schema.NullOr(ModelsConfig).pipe(Schema.withDecodingDefault(emptySection)),
   dream: Schema.NullOr(DreamConfig).pipe(Schema.withDecodingDefault(emptySection)),
   t3: Schema.NullOr(T3Config).pipe(Schema.withDecodingDefault(emptySection)),
+  browse: Schema.NullOr(BrowseConfig).pipe(Schema.withDecodingDefault(emptySection)),
+  heartbeatUrl: Schema.optional(HeartbeatUrl),
 });
 
 interface NormalizedConfigFile {
@@ -128,6 +148,12 @@ interface NormalizedConfigFile {
     readonly mcpUrl: string | undefined;
     readonly mcpToken: (typeof T3Token)["Type"] | undefined;
   };
+  readonly browse: {
+    readonly command: string | undefined;
+    readonly args: ReadonlyArray<string>;
+    readonly timeoutSeconds: number;
+  };
+  readonly heartbeatUrl: (typeof HeartbeatUrl)["Type"] | undefined;
 }
 
 export class ConfigError extends Schema.TaggedError<ConfigError>()("ConfigError", {
@@ -190,6 +216,12 @@ const normalizeConfigFile = (raw: typeof ConfigFile.Type): NormalizedConfigFile 
     mcpUrl: raw.t3?.mcpUrl,
     mcpToken: raw.t3?.mcpToken,
   },
+  browse: {
+    command: raw.browse?.command,
+    args: raw.browse?.args ?? DEFAULT_BROWSE_ARGS,
+    timeoutSeconds: raw.browse?.timeoutSeconds ?? DEFAULT_BROWSE_TIMEOUT_SECONDS,
+  },
+  heartbeatUrl: raw.heartbeatUrl,
 });
 
 const parseConfigFile = (file: string, source: string) =>
@@ -252,6 +284,16 @@ const envOverlay = (file: NormalizedConfigFile) =>
       mcpUrl: Config.schema(McpUrl, "T3_MCP_URL").pipe(Config.withDefault(file.t3.mcpUrl)),
       mcpToken: Config.schema(T3Token, "T3_MCP_TOKEN").pipe(Config.withDefault(file.t3.mcpToken)),
     }),
+    browse: Config.all({
+      command: Config.NonEmptyString("BROWSE_COMMAND").pipe(
+        Config.withDefault(file.browse.command),
+      ),
+      args: Config.succeed(file.browse.args),
+      timeoutSeconds: Config.succeed(file.browse.timeoutSeconds),
+    }),
+    heartbeatUrl: Config.schema(HeartbeatUrl, "HEARTBEAT_URL").pipe(
+      Config.withDefault(file.heartbeatUrl),
+    ),
   });
 
 const loadConfig = Effect.fnUntraced(function* (baseDir: string, defaultConfigFile: string) {
@@ -272,7 +314,18 @@ const loadConfig = Effect.fnUntraced(function* (baseDir: string, defaultConfigFi
       });
     }
   }
-  return { ...config, dataDir: resolvePath(baseDir, config.dataDir, path) };
+  if (config.heartbeatUrl !== undefined && !isHttpUrl(Redacted.value(config.heartbeatUrl))) {
+    return yield* new ConfigError({ message: "heartbeatUrl must be an http:// or https:// URL" });
+  }
+  const { command } = config.browse;
+  return {
+    ...config,
+    dataDir: resolvePath(baseDir, config.dataDir, path),
+    browse: {
+      ...config.browse,
+      command: command === undefined ? undefined : expandHome(command, path),
+    },
+  };
 });
 
 export class AppConfig extends Context.Service<

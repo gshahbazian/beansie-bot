@@ -34,6 +34,7 @@ import type {
   Message,
   ModelThinkingLevel,
   ToolCall,
+  ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import type {
   AgentChange,
@@ -53,6 +54,7 @@ import type {
 } from "@earendil-works/pi-durable";
 import type { Scope } from "effect";
 
+import { browseExtension } from "../browse/extension.ts";
 import { AppConfig } from "../config.ts";
 import { memoryExtension } from "../memory/extension.ts";
 import { t3Extension } from "../t3/extension.ts";
@@ -68,6 +70,14 @@ import type { BackendError, ModelSelection } from "./models.ts";
 const CLOSE_CONTEXT = withoutAbortSignal(BACKGROUND_CONTEXT);
 const OWNERLESS = { kind: "ownerless" } as const;
 const SCAN_PAGE_SIZE = 100;
+const SCREENSHOT_TOOL = "browse_call";
+const MAX_TURN_IMAGES = 4;
+const MAX_TURN_IMAGE_BYTES = 8 * 1024 * 1024;
+const IMAGE_EXTENSIONS = new Map([
+  ["image/png", "png"],
+  ["image/jpeg", "jpg"],
+  ["image/webp", "webp"],
+]);
 
 export class PiDurableError extends Schema.TaggedError<PiDurableError>()("PiDurableError", {
   operation: Schema.String,
@@ -157,6 +167,12 @@ export interface SessionObservation {
   readonly deltas: Stream.Stream<SessionDelta, PiDurableError>;
 }
 
+export interface TurnImage {
+  readonly name: string;
+  readonly mimeType: string;
+  readonly data: Uint8Array;
+}
+
 export type TurnEvent = Data.TaggedEnum<{
   readonly Accepted: { readonly entryId: string };
   readonly TextDelta: { readonly text: string };
@@ -170,6 +186,7 @@ export type TurnEvent = Data.TaggedEnum<{
     readonly callId: string;
     readonly name: string;
     readonly isError: boolean;
+    readonly images?: ReadonlyArray<TurnImage>;
   };
   readonly CliToolUse: {
     readonly invocationId: string;
@@ -273,8 +290,57 @@ const assistantMessage = (entry: EntryRecord) =>
 const isFailedAttempt = (message: AssistantMessage) =>
   message.stopReason === "error" || message.stopReason === "aborted";
 
+class TurnImages {
+  #count = 0;
+  #bytes = 0;
+
+  take(message: ToolResultMessage): ReadonlyArray<TurnImage> {
+    if (message.toolName !== SCREENSHOT_TOOL) {
+      return [];
+    }
+    const taken: Array<TurnImage> = [];
+    for (const block of message.content) {
+      const extension = block.type === "image" ? IMAGE_EXTENSIONS.get(block.mimeType) : undefined;
+      if (block.type !== "image" || extension === undefined) {
+        continue;
+      }
+      const data = new Uint8Array(Buffer.from(block.data, "base64"));
+      const isOverBudget =
+        this.#count >= MAX_TURN_IMAGES || this.#bytes + data.byteLength > MAX_TURN_IMAGE_BYTES;
+      if (isOverBudget) {
+        continue;
+      }
+      this.#count += 1;
+      this.#bytes += data.byteLength;
+      taken.push({
+        name: `screenshot-${this.#count}.${extension}`,
+        mimeType: block.mimeType,
+        data,
+      });
+    }
+    return taken;
+  }
+}
+
+const toolResultEvents = (entry: EntryRecord, images: TurnImages): ReadonlyArray<TurnEvent> =>
+  (entry.model ?? []).flatMap((message) => {
+    if (message.role !== "toolResult") {
+      return [];
+    }
+    const taken = images.take(message);
+    return [
+      TurnEvent.ToolResult({
+        callId: message.toolCallId,
+        name: message.toolName,
+        isError: message.isError,
+        ...(taken.length > 0 && { images: taken }),
+      }),
+    ];
+  });
+
 class TurnTracker {
   readonly #submissionId: SubmissionId;
+  readonly #images = new TurnImages();
   #lastEntry: EntryId | undefined;
   #sentText = 0;
   #sentThinking = 0;
@@ -319,15 +385,7 @@ class TurnTracker {
     if (!ToolResultEntry.is(entry)) {
       return [];
     }
-    return (entry.model ?? [])
-      .filter((message) => message.role === "toolResult")
-      .map((message) =>
-        TurnEvent.ToolResult({
-          callId: message.toolCallId,
-          name: message.toolName,
-          isError: message.isError,
-        }),
-      );
+    return toolResultEvents(entry, this.#images);
   }
 
   #assistantEvents(message: AssistantMessage): ReadonlyArray<TurnEvent> {
@@ -439,6 +497,7 @@ const makePiDurable = Effect.fnUntraced(function* (
   registry.install(yield* memoryExtension);
   registry.install(yield* t3Extension);
   registry.install(yield* schedulerExtension);
+  registry.install(yield* browseExtension);
 
   const onReport = (report: Report) => {
     runFork(logReport(report));
@@ -624,8 +683,13 @@ const makePiDurable = Effect.fnUntraced(function* (
     return records.filter((record) => record.owner === undefined).map(toSessionSummary);
   });
 
-  const entriesAfter = (conversation: Conversation, after: EntryId | undefined, upTo: EntryId) =>
-    callHarness("observeSession", async (context) => {
+  const entriesAfter = (
+    conversation: Conversation,
+    after: EntryId | undefined,
+    upTo: EntryId,
+    operation = "observeSession",
+  ) =>
+    callHarness(operation, async (context) => {
       const query = { maxEntryId: upTo, order: "ascending" as const };
       const range = after === undefined ? query : { ...query, minEntryId: after };
       const found: Array<EntryRecord> = [];
@@ -706,6 +770,15 @@ const makePiDurable = Effect.fnUntraced(function* (
     return { snapshot, deltas } satisfies SessionObservation;
   });
 
+  const turnEntries = (conversation: Conversation, entry: EntryId | undefined, answer: EntryId) => {
+    if (entry !== undefined) {
+      return entriesAfter(conversation, entry, answer, "sendMessage");
+    }
+    return callHarness("sendMessage", (context) =>
+      conversation.entries({ minEntryId: answer, maxEntryId: answer }, 1, undefined, context),
+    ).pipe(Effect.map((page) => page.items));
+  };
+
   const settledEvents = Effect.fnUntraced(function* (
     conversation: Conversation,
     submission: SubmissionRecord,
@@ -719,10 +792,17 @@ const makePiDurable = Effect.fnUntraced(function* (
       return Stream.concat(Stream.fromIterable(events), failUnanswered(submission));
     }
 
-    const page = yield* callHarness("sendMessage", (context) =>
-      conversation.entries({ minEntryId: answer, maxEntryId: answer }, 1, undefined, context),
-    );
-    const text = page.items.map((entry) => textOf(assistantMessage(entry)?.content ?? [])).join("");
+    const entries = yield* turnEntries(conversation, submission.entry, answer);
+    const images = new TurnImages();
+    for (const entry of entries) {
+      if (entry.id !== answer && ToolResultEntry.is(entry)) {
+        events.push(...toolResultEvents(entry, images));
+      }
+    }
+    const text = entries
+      .filter((entry) => entry.id === answer)
+      .map((entry) => textOf(assistantMessage(entry)?.content ?? []))
+      .join("");
     events.push(TurnEvent.Completed({ entryId: String(answer), text }));
     return Stream.fromIterable(events);
   });

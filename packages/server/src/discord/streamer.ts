@@ -2,11 +2,13 @@ import { Effect, Latch, Option, Ref, Schedule, Stream } from "effect";
 
 import { errorForLog } from "../logging.ts";
 import { PiDurableError, TurnEvent } from "../runtime/pi-durable.ts";
+import type { TurnImage } from "../runtime/pi-durable.ts";
 import { appendNotice, formatErrorNotice, formatPreview, formatReply } from "./format.ts";
 import { DiscordError, DiscordTransport, isUnavailable } from "./transport.ts";
 import type { DbError } from "../storage/gateway-db.ts";
 import type { TranscriptError } from "../storage/transcripts.ts";
-import type { OutboundMessage } from "./transport.ts";
+import type { ReplyPart } from "./format.ts";
+import type { OutboundMessage, SentMessage } from "./transport.ts";
 
 const EDIT_INTERVAL = "800 millis";
 const TYPING_INTERVAL = "8 seconds";
@@ -15,6 +17,9 @@ const DELIVERY_BACKOFF = Schedule.min([
   Schedule.exponential("500 millis"),
   Schedule.spaced("30 seconds"),
 ]);
+
+const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+const IMAGE_UPLOAD_RETRIES = 2;
 
 const REACTIONS = {
   admitted: "👀",
@@ -63,6 +68,25 @@ export const retryDelivery = <A, E, R>(write: Effect.Effect<A, E, R>) =>
     times: DELIVERY_RETRIES,
   });
 
+const isRetryableImageUpload = (error: unknown) =>
+  error instanceof DiscordError && error.reason === "request_failed";
+
+const fileSize = (content: string | Uint8Array) =>
+  typeof content === "string" ? Buffer.byteLength(content, "utf8") : content.byteLength;
+
+const imagesWithinBudget = (part: ReplyPart, images: ReadonlyArray<TurnImage>) => {
+  let used = part.files.reduce((total, file) => total + fileSize(file.content), 0);
+  const fitting: Array<{ readonly name: string; readonly content: Uint8Array }> = [];
+  for (const image of images) {
+    if (used + image.data.byteLength > MAX_UPLOAD_BYTES) {
+      continue;
+    }
+    used += image.data.byteLength;
+    fitting.push({ name: image.name, content: image.data });
+  }
+  return fitting;
+};
+
 export const react = Effect.fnUntraced(function* (
   { channelId, messageId }: MessageTarget,
   reaction: keyof typeof REACTIONS,
@@ -90,6 +114,7 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
   const preview = yield* Ref.make<Preview>({ text: "", replaceNext: false });
   const previewChanged = yield* Latch.make();
   const hasUsedTools = yield* Ref.make(false);
+  const images = yield* Ref.make<ReadonlyArray<TurnImage>>([]);
 
   const editReply = Effect.fnUntraced(function* (payload: OutboundMessage) {
     const existing = yield* Ref.get(replyId);
@@ -152,7 +177,8 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
       })).pipe(Effect.andThen(previewChanged.open), Effect.asVoid),
     ThinkingDelta: () => Effect.void,
     ToolCall: () => showToolUse,
-    ToolResult: () => Effect.void,
+    ToolResult: ({ images: produced = [] }) =>
+      Ref.update(images, (collected) => [...collected, ...produced]),
     CliToolUse: () => showToolUse,
     AttemptFailed: () => replaceOnNextDelta,
     Completed: () => Effect.void,
@@ -180,20 +206,53 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
     ),
   );
 
+  const deliverPart = Effect.fnUntraced(function* <E>(
+    part: ReplyPart,
+    attached: ReadonlyArray<TurnImage>,
+    write: (payload: OutboundMessage) => Effect.Effect<SentMessage, E>,
+  ) {
+    const imageFiles = imagesWithinBudget(part, attached);
+    if (imageFiles.length === 0) {
+      return yield* retryDelivery(write(part));
+    }
+    const withImages = { ...part, files: [...part.files, ...imageFiles] };
+    return yield* write(withImages).pipe(
+      Effect.retry({
+        while: isRetryableImageUpload,
+        schedule: DELIVERY_BACKOFF,
+        times: IMAGE_UPLOAD_RETRIES,
+      }),
+      Effect.catchIf(
+        (error) => error instanceof DiscordError && error.reason !== "unavailable",
+        (error) =>
+          Effect.logWarning(
+            "Could not upload screenshots, sending the reply without them",
+            errorForLog(error),
+          ).pipe(Effect.andThen(retryDelivery(write(part)))),
+      ),
+    );
+  });
+
   const deliverAnswer = Effect.fnUntraced(function* (entryId: string, text: string) {
-    const [first, ...rest] = formatReply(text);
+    const parts = formatReply(text);
+    const [first, ...rest] = parts;
     if (first === undefined) {
       return;
     }
-    const reply = yield* retryDelivery(writeReply(first));
+    const attached = yield* Ref.get(images);
+    const lastIndex = parts.length - 1;
+    const imagesFor = (index: number) => (index === lastIndex ? attached : []);
+    const reply = yield* deliverPart(first, imagesFor(0), writeReply);
     yield* recorder.replyDelivered({
       messageId: reply.id,
       createdTimestamp: reply.createdTimestamp,
       entryId,
       contentText: first.recordedText,
     });
-    for (const part of rest) {
-      const sent = yield* retryDelivery(transport.sendMessage(channelId, part));
+    for (const [offset, part] of rest.entries()) {
+      const sent = yield* deliverPart(part, imagesFor(offset + 1), (payload) =>
+        transport.sendMessage(channelId, payload),
+      );
       yield* recorder.replyDelivered({
         messageId: sent.id,
         createdTimestamp: sent.createdTimestamp,

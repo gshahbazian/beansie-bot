@@ -4,6 +4,7 @@ import { NodeServices } from "@effect/platform-node";
 import { ChannelType, MessageType, SnowflakeUtil } from "discord.js";
 import { ConfigProvider, Effect, FileSystem, Layer, Logger, Option, Schedule } from "effect";
 
+import { BrowseService } from "../browse/client.ts";
 import { AppConfig } from "../config.ts";
 import { DreamService } from "../memory/dream.ts";
 import { MemoryStore } from "../memory/store.ts";
@@ -22,9 +23,9 @@ import { ChannelSessions } from "./sessions.ts";
 import { DiscordError, DiscordTransport } from "./transport.ts";
 import type { Message } from "@earendil-works/pi-ai";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
-import type { Scope } from "effect";
+import type { Path, Scope } from "effect";
 import type { CommandRequest } from "./commands.ts";
-import type { DiscordChannel, InboundMessage, OutboundMessage } from "./transport.ts";
+import type { DiscordChannel, InboundMessage, OutboundFile, OutboundMessage } from "./transport.ts";
 
 export const GUILD = "100000000000000001";
 export const OWNER = "100000000000000002";
@@ -36,7 +37,7 @@ interface StoredMessage extends InboundMessage {
   content: string;
   replyTo: string | undefined;
   readonly edits: Array<string>;
-  readonly files: Array<string>;
+  readonly files: Array<OutboundFile["content"]>;
   readonly reactions: Set<string>;
   readonly reactionLog: Array<string>;
 }
@@ -51,6 +52,7 @@ export class FakeDiscord {
   failNextSend: ((payload: OutboundMessage) => boolean) | undefined;
   rejectReplies: DiscordError["reason"] | undefined;
   failNextHistoryFetch = false;
+  rejectImageUploads = false;
   historyFetches = 0;
   #lastId = SnowflakeUtil.generate();
 
@@ -155,6 +157,19 @@ export class FakeDiscord {
       return Effect.succeed(history);
     });
 
+  readonly #maybeRejectImages = ({ files = [] }: OutboundMessage) =>
+    Effect.suspend(() => {
+      const hasImages = files.some((file) => typeof file.content !== "string");
+      if (!this.rejectImageUploads || !hasImages) {
+        return Effect.void;
+      }
+      return new DiscordError({
+        operation: "sendMessage",
+        reason: "rejected",
+        message: "Request entity too large",
+      });
+    });
+
   readonly #maybeFailSend = (payload: OutboundMessage) =>
     Effect.suspend(() => {
       if (payload.replyTo !== undefined && this.rejectReplies !== undefined) {
@@ -194,12 +209,15 @@ export class FakeDiscord {
   readonly layer = Layer.succeed(DiscordTransport, {
     sendMessage: (channelId, payload) =>
       this.#channel("sendMessage", channelId).pipe(
+        Effect.tap(() => this.#maybeRejectImages(payload)),
         Effect.tap(() => this.#maybeFailSend(payload)),
         Effect.map((channel) => this.send(channel, payload)),
       ),
-    editMessage: (_channelId, messageId, { content, files = [] }) =>
-      this.#message("editMessage", messageId).pipe(
+    editMessage: (_channelId, messageId, payload) =>
+      this.#maybeRejectImages(payload).pipe(
+        Effect.andThen(this.#message("editMessage", messageId)),
         Effect.map((message) => {
+          const { content, files = [] } = payload;
           message.content = content;
           message.edits.push(content);
           message.files.splice(0, Infinity, ...files.map((file) => file.content));
@@ -237,7 +255,14 @@ export class FakeDiscord {
   });
 }
 
-export const setupDiscord = Effect.fnUntraced(function* (env: Record<string, string> = {}) {
+export const setupDiscord = Effect.fnUntraced(function* (
+  env: Record<string, string> = {},
+  browse: Layer.Layer<
+    BrowseService,
+    never,
+    FileSystem.FileSystem | Path.Path
+  > = BrowseService.layerDisabled,
+) {
   const fs = yield* FileSystem.FileSystem;
   const baseDir = yield* fs.makeTempDirectoryScoped();
   yield* fs.writeFileString(
@@ -271,7 +296,13 @@ models:
     Layer.provideMerge(PiDurableService.layer),
     Layer.provideMerge(SchedulerService.layer),
     Layer.provideMerge(
-      Layer.mergeAll(GatewayDb.layer, Transcripts.layer, MemoryStore.layer, T3CodeService.layer),
+      Layer.mergeAll(
+        GatewayDb.layer,
+        Transcripts.layer,
+        MemoryStore.layer,
+        T3CodeService.layer,
+        browse,
+      ),
     ),
     Layer.provideMerge(BackendRouter.layerModels(models)),
     Layer.provideMerge(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layerFrom(baseDir))),

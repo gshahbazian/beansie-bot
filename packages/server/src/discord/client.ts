@@ -5,6 +5,7 @@ import {
   DiscordAPIError,
   Events,
   GatewayIntentBits,
+  HTTPError,
   MessageFlags,
   RESTJSONErrorCodes,
   Routes,
@@ -40,6 +41,7 @@ import type { AutocompleteRequest, CommandRequest } from "./commands.ts";
 import type {
   DiscordChannel,
   InboundMessage,
+  OutboundFile,
   OutboundMessage,
   SentMessage,
   ThreadOptions,
@@ -54,6 +56,7 @@ const INTENTS = [
 
 const DOWNLOAD_TIMEOUT = "30 seconds";
 const NO_MENTIONS = { parse: [], repliedUser: false };
+const PAYLOAD_TOO_LARGE = 413;
 
 export class DiscordConfigError extends Schema.TaggedError<DiscordConfigError>()(
   "DiscordConfigError",
@@ -112,20 +115,30 @@ const toSentMessage = ({ id, createdTimestamp }: Message): SentMessage => ({
   createdTimestamp,
 });
 
+const fileBytes = ({ content }: OutboundFile) =>
+  typeof content === "string" ? Buffer.from(content, "utf8") : Buffer.from(content);
+
 const toMessageOptions = ({ content, files = [] }: OutboundMessage) => ({
   content,
   allowedMentions: NO_MENTIONS,
-  files: files.map(
-    (file) => new AttachmentBuilder(Buffer.from(file.content, "utf8"), { name: file.name }),
-  ),
+  files: files.map((file) => new AttachmentBuilder(fileBytes(file), { name: file.name })),
 });
 
 const errorReason = (cause: unknown) => {
+  if (cause instanceof HTTPError && cause.status === PAYLOAD_TOO_LARGE) {
+    return "rejected";
+  }
   if (!(cause instanceof DiscordAPIError)) {
     return "request_failed";
   }
   if (cause.code === RESTJSONErrorCodes.ThreadAlreadyCreatedForMessage) {
     return "thread_exists";
+  }
+  if (
+    cause.status === PAYLOAD_TOO_LARGE ||
+    cause.code === RESTJSONErrorCodes.RequestEntityTooLarge
+  ) {
+    return "rejected";
   }
   return cause.status === 403 || cause.status === 404 ? "unavailable" : "request_failed";
 };
@@ -448,19 +461,16 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
     isGuildShard(shardId) ? effect : Effect.void;
 
   const reconnected = Effect.andThen(
-    router.setConnection("connected"),
     alerts.reconnected(transport.sendMessage),
+    router.setConnection("connected"),
   );
 
   yield* listen(Events.ClientReady, () =>
-    Effect.logInfo("Discord ready").pipe(
+    alerts.connected(transport.sendMessage).pipe(
+      Effect.catchCause(() => Effect.logWarning("Could not prepare the startup notice")),
+      Effect.andThen(Effect.logInfo("Discord ready")),
       Effect.andThen(router.setConnection("connected")),
       Effect.andThen(dream.attachSender(transport.sendMessage)),
-      Effect.andThen(
-        alerts
-          .connected(transport.sendMessage)
-          .pipe(Effect.catchCause(() => Effect.logWarning("Could not prepare the startup notice"))),
-      ),
       Effect.andThen(
         Effect.all([registerCommands, startScheduler], { concurrency: "unbounded", discard: true }),
       ),
@@ -475,19 +485,15 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
     Effect.logError("Discord connection error", errorForLog(error)),
   );
   yield* listen(Events.ShardDisconnect, ({ code }, shardId) =>
-    Effect.logError("Discord disconnected", { code }).pipe(
-      Effect.andThen(whenGuildShard(shardId, alerts.reconnecting)),
+    whenGuildShard(shardId, alerts.reconnecting).pipe(
+      Effect.andThen(Effect.logError("Discord disconnected", { code })),
     ),
   );
   yield* listen(Events.ShardReconnecting, (shardId) =>
-    Effect.logWarning("Discord reconnecting").pipe(
-      Effect.andThen(
-        whenGuildShard(
-          shardId,
-          Effect.andThen(router.setConnection("reconnecting"), alerts.reconnecting),
-        ),
-      ),
-    ),
+    whenGuildShard(
+      shardId,
+      Effect.andThen(alerts.reconnecting, router.setConnection("reconnecting")),
+    ).pipe(Effect.andThen(Effect.logWarning("Discord reconnecting"))),
   );
   yield* listen(Events.ShardReady, (shardId) =>
     Effect.logInfo("Discord shard ready").pipe(

@@ -20,6 +20,7 @@ import { describe, expect, it } from "vitest";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import type { Message, TranscriptContext } from "@earendil-works/pi-ai";
 
+import { BrowseService } from "../browse/client.ts";
 import { AppConfig } from "../config.ts";
 import { MemoryStore } from "../memory/store.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
@@ -88,7 +89,15 @@ const setup = Effect.fnUntraced(function* (cliEnv?: Record<string, string>) {
   const router = cliEnv === undefined ? BackendRouter.layerModels(models) : BackendRouter.layer;
   const layer = PiDurableService.layer.pipe(
     Layer.provide(SchedulerService.layer),
-    Layer.provide(Layer.mergeAll(router, GatewayDb.layer, MemoryStore.layer, T3CodeService.layer)),
+    Layer.provide(
+      Layer.mergeAll(
+        router,
+        GatewayDb.layer,
+        MemoryStore.layer,
+        T3CodeService.layer,
+        BrowseService.layerDisabled,
+      ),
+    ),
     Layer.provide(CliStatusBus.layer),
     Layer.provide(HostEnvironment.layerFrom(baseDir)),
     Layer.provide(AppConfig.layerFrom(baseDir, "config.yaml")),

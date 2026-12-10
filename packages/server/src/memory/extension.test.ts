@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import type { Message, ToolCall, TranscriptContext } from "@earendil-works/pi-ai";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 
+import { BrowseService } from "../browse/client.ts";
 import { AppConfig } from "../config.ts";
 import { CliStatusBus } from "../runtime/cli-providers/status.ts";
 import { HostEnvironment } from "../runtime/host-env.ts";
@@ -41,6 +42,7 @@ const setup = Effect.fnUntraced(function* () {
         GatewayDb.layer,
         MemoryStore.layer,
         T3CodeService.layer,
+        BrowseService.layerDisabled,
       ),
     ),
     Layer.provide(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layerFrom(baseDir))),

@@ -8,6 +8,7 @@ import {
   HttpApiSchema,
 } from "effect/http-api";
 
+import { BrowseService } from "./browse/client.ts";
 import { DiscordId } from "./discord-id.ts";
 import { DiscordService } from "./discord/client.ts";
 import { DreamService, formatDreamFailure } from "./memory/dream.ts";
@@ -34,12 +35,17 @@ const DiscordHealth = Schema.Struct({
   pingMs: Schema.optionalKey(Schema.Number),
 });
 
+const BrowseHealth = Schema.Struct({
+  status: Schema.Literals(["disabled", "idle", "connected", "error"]),
+});
+
 const healthFields = {
   service: Schema.Literal("beansie-bot"),
   uptimeSeconds: Schema.Number,
   database: Schema.Literals(["ok", "error"]),
   unfinishedTurns: Schema.NullOr(Schema.Number),
   discord: DiscordHealth,
+  browse: BrowseHealth,
 };
 
 export const HealthOk = Schema.Struct({ status: Schema.Literal("ok"), ...healthFields });
@@ -401,6 +407,7 @@ const asHttp = Effect.mapError(toHttpError);
 const SystemGroupLive = HttpApiBuilder.group(BeansieApi, "system", (handlers) =>
   Effect.gen(function* () {
     const discord = yield* DiscordService;
+    const browse = yield* BrowseService;
     const db = yield* GatewayDb;
     const bootedAt = yield* Effect.sync(() => process.hrtime.bigint());
 
@@ -428,6 +435,7 @@ const SystemGroupLive = HttpApiBuilder.group(BeansieApi, "system", (handlers) =>
         database,
         unfinishedTurns,
         discord: discordHealth,
+        browse: yield* browse.getHealth(),
       };
       if (database === "ok" && isDiscordHealthy) {
         return HealthOk.make({ status: "ok", ...fields });

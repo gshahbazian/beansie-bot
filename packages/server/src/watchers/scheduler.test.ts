@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import type { Message, ToolCall } from "@earendil-works/pi-ai";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 
+import { BrowseService } from "../browse/client.ts";
 import { DiscordService } from "../discord/client.ts";
 import { ScheduledExecutor } from "../discord/scheduled.ts";
 import {
@@ -74,6 +75,7 @@ const serveHttp = Effect.fnUntraced(function* () {
       Layer.provideMerge(HttpRouter.layer),
       Layer.provide(NodeHttpServer.layerHttpServices),
       Layer.provide(discordService),
+      Layer.provide(BrowseService.layerDisabled),
       Layer.provide(Layer.succeedContext(services)),
     ),
     { disableLogger: true },

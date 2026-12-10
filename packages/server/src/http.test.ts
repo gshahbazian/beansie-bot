@@ -5,6 +5,7 @@ import { ConfigProvider, Context, Effect, Fiber, FileSystem, Layer, Option, Sche
 import { HttpRouter } from "effect/http";
 import { describe, expect, it } from "vitest";
 
+import { BrowseService } from "./browse/client.ts";
 import { AppConfig, ConfigError } from "./config.ts";
 import { DiscordService } from "./discord/client.ts";
 import { echoPrompts, runScoped, waitUntil } from "./discord/testing.ts";
@@ -19,6 +20,7 @@ import { PiDurableService } from "./runtime/pi-durable.ts";
 import { DbError, GatewayDb } from "./storage/gateway-db.ts";
 import { T3CodeService } from "./t3/client.ts";
 import { SchedulerService } from "./watchers/scheduler.ts";
+import type { BrowseHealth } from "./browse/client.ts";
 import type { DiscordHealth } from "./discord/client.ts";
 
 const CHANNEL = "100000000000000010";
@@ -55,6 +57,7 @@ const deltaFrames = decodeFrames(Schema.decodeUnknownSync(Schema.fromJsonString(
 
 interface Faults {
   discord: DiscordHealth;
+  browse: BrowseHealth;
   failPing: boolean;
   failUnfinishedTurns: boolean;
 }
@@ -83,6 +86,7 @@ const setupHttp = Effect.fnUntraced(function* () {
   models.setProvider(faux.provider);
   const faults: Faults = {
     discord: { status: "disabled" },
+    browse: { status: "disabled" },
     failPing: false,
     failUnfinishedTurns: false,
   };
@@ -104,6 +108,12 @@ const setupHttp = Effect.fnUntraced(function* () {
     sendChannelMessage: () => Effect.die("unused"),
     createThread: () => Effect.die("unused"),
     withChannelLock: (_channelId, effect) => effect,
+  });
+
+  const FakeBrowseService = Layer.succeed(BrowseService, {
+    getHealth: () => Effect.sync(() => faults.browse),
+    listTools: () => Effect.die("unused"),
+    callTool: () => Effect.die("unused"),
   });
 
   const watches = { open: 0 };
@@ -134,6 +144,7 @@ const setupHttp = Effect.fnUntraced(function* () {
           FaultyGatewayDb,
           MemoryStore.layer,
           T3CodeService.layer,
+          FakeBrowseService,
           BackendRouter.layerModels(models),
         ),
       ),
@@ -207,11 +218,21 @@ describe("beansie-bot HTTP API", () => {
           database: "ok",
           unfinishedTurns: 0,
           discord: { status: "disabled" },
+          browse: { status: "disabled" },
         },
       });
 
       faults.discord = { status: "ready", guildId: "100000000000000001", pingMs: 42 };
-      expect((yield* call("GET", "/health")).status).toBe(200);
+      faults.browse = { status: "idle" };
+      expect(yield* call("GET", "/health")).toMatchObject({
+        status: 200,
+        json: { status: "ok", browse: { status: "idle" } },
+      });
+      faults.browse = { status: "error" };
+      expect(yield* call("GET", "/health")).toMatchObject({
+        status: 200,
+        json: { status: "ok", browse: { status: "error" } },
+      });
 
       faults.discord = { status: "disconnected", guildId: "100000000000000001" };
       expect(yield* call("GET", "/health")).toMatchObject({

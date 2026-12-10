@@ -16,6 +16,7 @@ import { SqlClient } from "effect/sql";
 import { describe, expect, it } from "vitest";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 
+import { BrowseService } from "../browse/client.ts";
 import { AppConfig } from "../config.ts";
 import { runScoped, waitUntil } from "../discord/testing.ts";
 import { CliStatusBus } from "../runtime/cli-providers/status.ts";
@@ -95,7 +96,13 @@ models:
     Layer.provideMerge(PiDurableService.layer),
     Layer.provideMerge(SchedulerService.layer),
     Layer.provideMerge(
-      Layer.mergeAll(GatewayDb.layer, Transcripts.layer, MemoryStore.layer, T3CodeService.layer),
+      Layer.mergeAll(
+        GatewayDb.layer,
+        Transcripts.layer,
+        MemoryStore.layer,
+        T3CodeService.layer,
+        BrowseService.layerDisabled,
+      ),
     ),
     Layer.provideMerge(BackendRouter.layerModels(models)),
     Layer.provideMerge(Layer.mergeAll(CliStatusBus.layer, HostEnvironment.layerFrom(baseDir))),

@@ -1,4 +1,6 @@
-import { homedir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
 import { ConfigProvider, Effect, FileSystem, Layer, Path, Redacted } from "effect";
@@ -7,6 +9,9 @@ import { describe, expect, it } from "vitest";
 import { AppConfig, ConfigError } from "./config.ts";
 
 const EXAMPLE_CONFIG = fileURLToPath(new URL("../../../config.example.yaml", import.meta.url));
+const INSTALL_LAUNCHD = fileURLToPath(
+  new URL("../../../scripts/install-launchd.sh", import.meta.url),
+);
 const FILE_USER = "111111111111111111";
 const ENV_USERS = ["222222222222222222", "333333333333333333"];
 
@@ -44,6 +49,8 @@ describe("AppConfig", () => {
       },
       dream: { schedule: "0 3 * * *" },
       t3: { mcpUrl: undefined, mcpToken: undefined },
+      browse: { command: undefined, args: ["mcp"], timeoutSeconds: 60 },
+      heartbeatUrl: undefined,
     });
   });
 
@@ -103,6 +110,39 @@ models:
     expect(emptySections.models.channels).toEqual({});
   });
 
+  it("expands the browse command, bounds its timeout, and never echoes the heartbeat URL", async () => {
+    const { config } = await Effect.runPromise(
+      load({
+        yaml: 'browse:\n  command: "~/.local/bin/browse"\n  timeoutSeconds: 300\n',
+        env: { HEARTBEAT_URL: "https://hc-ping.example/secret-check" },
+      }),
+    );
+    expect(config.browse).toEqual({
+      command: `${homedir()}/.local/bin/browse`,
+      args: ["mcp"],
+      timeoutSeconds: 300,
+    });
+    expect(String(config.heartbeatUrl)).not.toContain("secret-check");
+    expect(config.heartbeatUrl && Redacted.value(config.heartbeatUrl)).toBe(
+      "https://hc-ping.example/secret-check",
+    );
+
+    const bare = await Effect.runPromise(load({ env: { BROWSE_COMMAND: "browse" } }));
+    expect(bare.config.browse.command).toBe("browse");
+
+    const timeout = await Effect.runPromise(
+      Effect.flip(load({ yaml: "browse:\n  timeoutSeconds: 301\n" })),
+    );
+    expect(timeout.message).toContain('["timeoutSeconds"]');
+
+    const badUrl = await Effect.runPromise(
+      Effect.flip(load({ yaml: 'heartbeatUrl: "ftp://hc-ping.example/secret-check"\n' })),
+    );
+    expect(badUrl).toBeInstanceOf(ConfigError);
+    expect(badUrl.message).toContain("heartbeatUrl must be an http:// or https:// URL");
+    expect(badUrl.message).not.toContain("secret-check");
+  });
+
   it("fails with a ConfigError naming every invalid key", async () => {
     const error = await Effect.runPromise(
       Effect.flip(
@@ -136,4 +176,27 @@ models:
     );
     expect(impossible.message).toContain('dream.schedule "0 3 31 2 *" is not a valid cron');
   });
+});
+
+describe("install-launchd.sh", () => {
+  it.skipIf(process.platform !== "darwin")(
+    "renders a plist that passes plutil -lint without touching LaunchAgents",
+    () => {
+      const home = mkdtempSync(`${tmpdir()}/beansie-home-`);
+      try {
+        const result = spawnSync(INSTALL_LAUNCHD, ["--dry-run"], {
+          encoding: "utf8",
+          env: { ...process.env, HOME: home, CONFIG_PATH: "~/beansie & <bot>.yaml" },
+        });
+        expect(result.status).toBe(0);
+        expect(result.stderr).toContain(": OK");
+        expect(result.stdout).toContain("<string>com.beansie-bot.server</string>");
+        expect(result.stdout).toContain("<string>~/beansie &amp; &lt;bot&gt;.yaml</string>");
+        expect(result.stdout).not.toContain("__");
+        expect(existsSync(`${home}/Library`)).toBe(false);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
 });

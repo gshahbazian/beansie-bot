@@ -4,7 +4,13 @@ import type { Effect } from "effect";
 
 export class DiscordError extends Schema.TaggedError<DiscordError>()("DiscordError", {
   operation: Schema.String,
-  reason: Schema.Literals(["disabled", "unavailable", "thread_exists", "request_failed"]),
+  reason: Schema.Literals([
+    "disabled",
+    "unavailable",
+    "thread_exists",
+    "rejected",
+    "request_failed",
+  ]),
   message: Schema.String,
   cause: Schema.optional(Schema.Defect()),
 }) {}
@@ -57,7 +63,7 @@ export interface FetchedMessage extends InboundMessage {
 
 export interface OutboundFile {
   readonly name: string;
-  readonly content: string;
+  readonly content: string | Uint8Array;
 }
 
 export interface OutboundMessage {

@@ -9,10 +9,12 @@ import {
 } from "effect/http-api";
 
 import { DiscordService } from "./discord/client.ts";
+import { DreamService, formatDreamFailure } from "./memory/dream.ts";
 import { PiDurableService, TurnEvent } from "./runtime/pi-durable.ts";
 import { GatewayDb } from "./storage/gateway-db.ts";
 import type { BackendError } from "./runtime/models.ts";
 import type { PiDurableError } from "./runtime/pi-durable.ts";
+import { DreamRunStatus } from "./storage/gateway-db.ts";
 import type { DbError } from "./storage/gateway-db.ts";
 
 const LOOPBACK_HOST = /^(?:127\.0\.0\.1|\[::1\]|localhost)(?::\d{1,5})?$/iu;
@@ -90,6 +92,32 @@ const TurnReply = Schema.Struct({
   text: Schema.String,
 });
 
+const DreamRunInfo = Schema.Struct({
+  id: Schema.Int,
+  status: DreamRunStatus,
+  startedAt: Schema.String,
+  finishedAt: Schema.NullOr(Schema.String),
+  gitCommitSha: Schema.NullOr(Schema.String),
+  summary: Schema.NullOr(Schema.String),
+});
+
+const DreamStatus = Schema.Struct({
+  enabled: Schema.Boolean,
+  schedule: Schema.String,
+  nextRunAt: Schema.NullOr(Schema.String),
+  isRunning: Schema.Boolean,
+  lastRun: Schema.NullOr(DreamRunInfo),
+});
+
+const DreamRunResult = Schema.Struct({
+  runId: Schema.Int,
+  status: Schema.Literals(["completed", "noop"]),
+  gitCommitSha: Schema.NullOr(Schema.String),
+  summary: Schema.String,
+  diffStat: Schema.String,
+  hasMore: Schema.Boolean,
+});
+
 export class InvalidRequest extends Schema.TaggedError<InvalidRequest>()(
   "InvalidRequest",
   { message: Schema.String },
@@ -118,6 +146,18 @@ export class ServerError extends Schema.TaggedError<ServerError>()(
   "ServerError",
   { message: Schema.String },
   { httpApiStatus: 500 },
+) {}
+
+export class DreamBusy extends Schema.TaggedError<DreamBusy>()(
+  "DreamBusy",
+  { message: Schema.String },
+  { httpApiStatus: 409 },
+) {}
+
+export class DreamFailed extends Schema.TaggedError<DreamFailed>()(
+  "DreamFailed",
+  { message: Schema.String },
+  { httpApiStatus: 502 },
 ) {}
 
 const SessionErrors = [InvalidRequest, NotFound, TurnAborted, TurnFailed, ServerError];
@@ -197,7 +237,34 @@ export class SessionsGroup extends HttpApiGroup.make("sessions")
     }),
   ) {}
 
-export class BeansieApi extends HttpApi.make("beansie-bot").add(SystemGroup).add(SessionsGroup) {}
+export class DreamGroup extends HttpApiGroup.make("dream")
+  .add(
+    HttpApiEndpoint.get("status", "/dream", {
+      success: DreamStatus,
+      error: [ServerError],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.patch("updateSchedule", "/dream/schedule", {
+      payload: Schema.Struct({
+        schedule: Schema.optionalKey(Schema.NullOr(Schema.String)),
+        enabled: Schema.optionalKey(Schema.Boolean),
+      }),
+      success: DreamStatus,
+      error: [InvalidRequest, ServerError],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("run", "/dream", {
+      success: DreamRunResult,
+      error: [DreamBusy, DreamFailed],
+    }),
+  ) {}
+
+export class BeansieApi extends HttpApi.make("beansie-bot")
+  .add(SystemGroup)
+  .add(SessionsGroup)
+  .add(DreamGroup) {}
 
 const piDurableErrors = {
   session_not_found: (message: string) => new NotFound({ message }),
@@ -431,6 +498,37 @@ const SessionsGroupLive = HttpApiBuilder.group(BeansieApi, "sessions", (handlers
   }),
 );
 
+const databaseFailed = () => new ServerError({ message: "The gateway database failed" });
+
+const DreamGroupLive = HttpApiBuilder.group(BeansieApi, "dream", (handlers) =>
+  Effect.gen(function* () {
+    const dream = yield* DreamService;
+
+    const run = dream.runNow().pipe(
+      Effect.mapError((error) =>
+        Match.valueTags(error, {
+          DreamAlreadyRunningError: ({ message }) => new DreamBusy({ message }),
+          DreamError: (failure) => new DreamFailed({ message: formatDreamFailure(failure) }),
+        }),
+      ),
+    );
+
+    return handlers
+      .handle("status", () => dream.status().pipe(Effect.mapError(databaseFailed)))
+      .handle("updateSchedule", ({ payload }) =>
+        dream.updateSchedule(payload).pipe(
+          Effect.mapError((error) =>
+            Match.valueTags(error, {
+              InvalidDreamSchedule: ({ message }) => new InvalidRequest({ message }),
+              DbError: databaseFailed,
+            }),
+          ),
+        ),
+      )
+      .handle("run", () => run);
+  }),
+);
+
 const isForbidden = (request: HttpServerRequest.HttpServerRequest) => {
   const { host, origin } = request.headers;
   if (host !== undefined && !LOOPBACK_HOST.test(host)) {
@@ -452,5 +550,5 @@ export const LoopbackGuardLayer = HttpRouter.middleware(
 );
 
 export const BeansieApiLayer = HttpApiBuilder.layer(BeansieApi).pipe(
-  Layer.provide([SystemGroupLive, SessionsGroupLive]),
+  Layer.provide([SystemGroupLive, SessionsGroupLive, DreamGroupLive]),
 );

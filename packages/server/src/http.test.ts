@@ -1,5 +1,5 @@
 import { createModels } from "@earendil-works/pi-ai";
-import { fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { NodeHttpServer } from "@effect/platform-node";
 import { ConfigProvider, Context, Effect, Fiber, FileSystem, Layer, Option, Schema } from "effect";
 import { HttpRouter } from "effect/http";
@@ -10,6 +10,7 @@ import { DiscordService } from "./discord/client.ts";
 import { echoPrompts, runScoped, waitUntil } from "./discord/testing.ts";
 import { SessionsSseRouteLayer } from "./http-sse.ts";
 import { BeansieApiLayer, LoopbackGuardLayer } from "./http.ts";
+import { DreamService } from "./memory/dream.ts";
 import { MemoryStore } from "./memory/store.ts";
 import { CliStatusBus } from "./runtime/cli-providers/status.ts";
 import { HostEnvironment } from "./runtime/host-env.ts";
@@ -64,7 +65,7 @@ const writeConfig = Effect.fnUntraced(function* () {
   const baseDir = yield* fs.makeTempDirectoryScoped();
   yield* fs.writeFileString(
     `${baseDir}/config.yaml`,
-    "dataDir: ./data\nmodels:\n  default: faux/small\n",
+    "dataDir: ./data\nmodels:\n  default: faux/small\n  dream: faux/large\n",
   );
   return baseDir;
 });
@@ -123,7 +124,8 @@ const setupHttp = Effect.fnUntraced(function* () {
   ).pipe(Layer.provide(PiDurableService.layer));
 
   const services = yield* Layer.build(
-    Layer.mergeAll(CountedPiDurable, FakeDiscordService).pipe(
+    Layer.mergeAll(DreamService.layer, FakeDiscordService).pipe(
+      Layer.provideMerge(CountedPiDurable),
       Layer.provideMerge(
         Layer.mergeAll(FaultyGatewayDb, MemoryStore.layer, BackendRouter.layerModels(models)),
       ),
@@ -336,6 +338,99 @@ describe("beansie-bot HTTP API", () => {
       expect(
         (yield* call("POST", `/sessions/${sessionId}/fork`, { entryId: "999999" })).status,
       ).toBe(404);
+    });
+
+    await runScoped(program);
+  });
+
+  it("reports, reschedules, and runs the nightly dream", async () => {
+    const program = Effect.gen(function* () {
+      const { faux, services, call } = yield* setupHttp();
+
+      expect(yield* call("GET", "/dream")).toMatchObject({
+        status: 200,
+        json: {
+          enabled: true,
+          schedule: "0 3 * * *",
+          nextRunAt: expect.any(String),
+          isRunning: false,
+          lastRun: null,
+        },
+      });
+      expect((yield* call("PATCH", "/dream/schedule", { schedule: "not cron" })).status).toBe(400);
+      expect(yield* call("PATCH", "/dream/schedule", { enabled: false })).toMatchObject({
+        status: 200,
+        json: { enabled: false, schedule: "0 3 * * *", nextRunAt: null },
+      });
+      expect(
+        yield* call("PATCH", "/dream/schedule", { schedule: "30 4 * * *", enabled: true }),
+      ).toMatchObject({
+        status: 200,
+        json: { enabled: true, schedule: "30 4 * * *", nextRunAt: expect.any(String) },
+      });
+      expect(yield* call("PATCH", "/dream/schedule", { schedule: "0 3 31 2 *" })).toMatchObject({
+        status: 400,
+        json: { message: expect.stringContaining('Invalid cron expression "0 3 31 2 *"') },
+      });
+      expect(yield* call("GET", "/dream")).toMatchObject({
+        json: { enabled: true, schedule: "30 4 * * *" },
+      });
+
+      expect(yield* call("POST", "/dream")).toEqual({
+        status: 200,
+        json: {
+          runId: 1,
+          status: "noop",
+          gitCommitSha: null,
+          summary: "Nothing new to consolidate.",
+          diffStat: "",
+          hasMore: false,
+        },
+      });
+      expect(yield* call("GET", "/dream")).toMatchObject({
+        json: { lastRun: { id: 1, status: "completed" } },
+      });
+
+      const store = Context.get(services, MemoryStore);
+      const { promise: opened, resolve: release } = Promise.withResolvers<void>();
+      const model = { reached: false };
+      const output = {
+        memoryMd: "# Memory",
+        projectsMd: "# Projects",
+        environmentMd: "# Environment",
+        shortTermMd: "# Short-Term Memory",
+        changelog: "- Consolidated a note",
+        summary: "Consolidated a note.",
+      };
+      faux.setResponses([
+        async () => {
+          model.reached = true;
+          await opened;
+          return fauxAssistantMessage(JSON.stringify(output));
+        },
+        fauxAssistantMessage("not json"),
+      ]);
+
+      yield* store.appendShortTerm({ note: "consolidate me" });
+      const first = yield* Effect.forkChild(call("POST", "/dream"));
+      yield* waitUntil(() => model.reached);
+      expect(yield* call("POST", "/dream")).toMatchObject({
+        status: 409,
+        json: { message: "A dream run is already in progress." },
+      });
+      release();
+      expect(yield* Fiber.join(first)).toMatchObject({
+        status: 200,
+        json: { runId: 2, status: "completed", summary: "Consolidated a note." },
+      });
+
+      yield* store.appendShortTerm({ note: "consolidate me again" });
+      expect(yield* call("POST", "/dream")).toMatchObject({
+        status: 502,
+        json: {
+          message: "⚠️ Nightly dream run #3 failed (invalid_output). Check server logs.",
+        },
+      });
     });
 
     await runScoped(program);

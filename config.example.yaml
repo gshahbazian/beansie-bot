@@ -5,7 +5,7 @@
 #
 # Environment variables override this file:
 #   HOST, PORT, DATA_DIR, DISCORD_BOT_TOKEN, DISCORD_GUILD_ID, DISCORD_ALERTS_CHANNEL_ID,
-#   ALLOWED_USER_IDS (comma-separated)
+#   DISCORD_DREAM_LOG_CHANNEL_ID, ALLOWED_USER_IDS (comma-separated)
 #
 # CONFIG_PATH loads a different file. Relative paths resolve from the repository root.
 
@@ -27,6 +27,9 @@ discord:
   # Channel for startup and reconnect notices. Without it, notices are only logged.
   # alertsChannelId: "123456789012345678"
 
+  # Channel for nightly dream reports. Without it, reports are only logged.
+  # dreamLogChannelId: "123456789012345678"
+
   # Only these users can talk to the bot. Empty means nobody.
   allowedUserIds: []
   # allowedUserIds:
@@ -44,3 +47,8 @@ models:
     research: "openai/gpt-6.2-sol"
     ops: "openai/gpt-6.2-sol"
     coding: "anthropic/claude-opus-5-5"
+
+# Nightly memory consolidation ("dream").
+dream:
+  # Cron expression in the server's local time zone. Set to null to disable the schedule.
+  schedule: "0 3 * * *"

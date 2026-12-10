@@ -1,10 +1,11 @@
 import { ChannelType, channelMention, messageLink, SlashCommandBuilder } from "discord.js";
-import { Array, Context, DateTime, Duration, Effect, Layer, Option, Schema } from "effect";
+import { Array, Context, DateTime, Duration, Effect, Layer, Match, Option, Schema } from "effect";
 import type { SlashCommandStringOption } from "discord.js";
 
 import { AppConfig } from "../config.ts";
 import { DiscordId } from "../discord-id.ts";
 import { errorForLog } from "../logging.ts";
+import { DreamService, formatDreamFailure, formatDreamReply } from "../memory/dream.ts";
 import { getPrompt } from "../prompts.ts";
 import { renderHistory } from "../runtime/cli-providers/shared.ts";
 import { completeText } from "../runtime/complete-text.ts";
@@ -121,6 +122,9 @@ export const COMMAND_DEFINITIONS = [
     .setName("summarize")
     .setDescription("Post a summary of this fork back to the conversation it came from"),
   new SlashCommandBuilder()
+    .setName("dream")
+    .setDescription("Consolidate recent conversations into memory now"),
+  new SlashCommandBuilder()
     .setName("status")
     .setDescription("Show the session, model, and connection status"),
 ].map((command) => command.toJSON());
@@ -150,6 +154,7 @@ const makeDiscordCommands = Effect.gen(function* () {
   const router = yield* DiscordRouter;
   const transport = yield* DiscordTransport;
   const transcripts = yield* Transcripts;
+  const dreams = yield* DreamService;
   const policy = {
     guildId: discord.guildId,
     allowedUserIds: new Set(discord.allowedUserIds),
@@ -513,12 +518,28 @@ const makeDiscordCommands = Effect.gen(function* () {
     yield* request.editReply(lines.join("\n"));
   });
 
+  const runDream = Effect.fnUntraced(function* (request: CommandRequest) {
+    const result = yield* dreams.runNow().pipe(
+      Effect.mapError(
+        (error) =>
+          new RequestRejected({
+            message: Match.valueTags(error, {
+              DreamAlreadyRunningError: ({ message }) => message,
+              DreamError: formatDreamFailure,
+            }),
+          }),
+      ),
+    );
+    yield* request.editReply(formatDreamReply(result));
+  });
+
   const handlers = new Map<string, CommandHandler>([
     ["fork", forkChannel],
     ["new", startFresh],
     ["model", changeModel],
     ["stop", stopTurn],
     ["summarize", summarizeFork],
+    ["dream", runDream],
     ["status", showStatus],
   ]);
 

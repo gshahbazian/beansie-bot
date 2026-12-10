@@ -42,6 +42,7 @@ describe("AppConfig", () => {
         dream: "anthropic/claude-opus-5-5",
         channels: {},
       },
+      dream: { schedule: "0 3 * * *" },
     });
   });
 
@@ -117,5 +118,16 @@ models:
     );
     expect(syntaxError).toBeInstanceOf(ConfigError);
     expect(syntaxError.message).toContain("config.yaml");
+
+    const cronError = await Effect.runPromise(
+      Effect.flip(load({ yaml: 'dream:\n  schedule: "not a cron"\n' })),
+    );
+    expect(cronError.message).toContain(
+      'dream.schedule "not a cron" is not a valid cron expression',
+    );
+    const impossible = await Effect.runPromise(
+      Effect.flip(load({ yaml: 'dream:\n  schedule: "0 3 31 2 *"\n' })),
+    );
+    expect(impossible.message).toContain('dream.schedule "0 3 31 2 *" is not a valid cron');
   });
 });

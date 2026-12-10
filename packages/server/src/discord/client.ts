@@ -28,6 +28,7 @@ import type {
 import { AlertsService } from "../alerts.ts";
 import { AppConfig } from "../config.ts";
 import { errorForLog } from "../logging.ts";
+import { DreamService } from "../memory/dream.ts";
 import { traced } from "../telemetry.ts";
 import { COMMAND_DEFINITIONS, DiscordCommands } from "./commands.ts";
 import { DiscordRouter } from "./router.ts";
@@ -372,6 +373,7 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
   const commands = Context.get(services, DiscordCommands);
   const sessions = Context.get(services, ChannelSessions);
   const alerts = yield* AlertsService;
+  const dream = yield* DreamService;
   const runFork = yield* FiberSet.makeRuntime();
 
   const listen = <Event extends keyof ClientEvents>(
@@ -426,6 +428,7 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
   yield* listen(Events.ClientReady, () =>
     Effect.logInfo("Discord ready").pipe(
       Effect.andThen(router.setConnection("connected")),
+      Effect.andThen(dream.attachSender(transport.sendMessage)),
       Effect.andThen(
         alerts
           .connected(transport.sendMessage)

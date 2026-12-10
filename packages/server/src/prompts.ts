@@ -10,6 +10,8 @@ export const PROMPT_FILES = {
   "compaction/focus": "compaction/focus.md",
   "summarize/system": "summarize/system.md",
   "summarize/instructions": "summarize/instructions.md",
+  "dream/system": "dream/system.md",
+  "dream/instructions": "dream/instructions.md",
   "memory/long-term-intro": "memory/long-term-intro.md",
   "memory/short-term-intro": "memory/short-term-intro.md",
   "tools/note-short-term": "tools/note-short-term.md",

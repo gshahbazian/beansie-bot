@@ -20,6 +20,7 @@ import { runGatewayMigrations } from "./gateway-migrations.ts";
 import { MessageRecord } from "./message-record.ts";
 
 const DEFAULT_SEARCH_LIMIT = 20;
+const DREAM_SEED_WINDOW = "24 hours";
 const SQLITE_ERROR_CODE = 1;
 
 class StaleCursorUpdate extends Data.TaggedError("StaleCursorUpdate")<Record<never, never>> {}
@@ -60,6 +61,54 @@ export type NewDiscordTurn = Pick<
   DiscordTurn,
   "discordMessageId" | "discordChannelId" | "sessionId"
 >;
+
+export const DreamRunStatus = Schema.Literals(["inferring", "applying", "completed", "failed"]);
+
+export const DreamRun = Schema.Struct({
+  id: Schema.Int,
+  startedAt: Schema.DateTimeUtcFromString,
+  finishedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  baseSha: Schema.NullOr(Schema.String),
+  batchStartRowid: Schema.Int,
+  batchEndRowid: Schema.Int,
+  gitCommitSha: Schema.NullOr(Schema.String),
+  summary: Schema.NullOr(Schema.String),
+  status: DreamRunStatus,
+  errorCode: Schema.NullOr(Schema.String),
+});
+
+export type DreamRun = typeof DreamRun.Type;
+
+export const DreamState = Schema.Struct({
+  enabledAt: Schema.DateTimeUtcFromString,
+  lastProcessedRowid: Schema.Int,
+  lastOverdueAlertAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+  scheduleExpr: Schema.NullOr(Schema.String),
+  scheduleEnabled: Schema.NullOr(Schema.BooleanFromBit),
+});
+
+export type DreamState = typeof DreamState.Type;
+
+export const DreamMessage = Schema.Struct({ rowid: Schema.Int, ...MessageRecord.fields });
+
+export type DreamMessage = typeof DreamMessage.Type;
+
+export interface DreamSchedule {
+  readonly scheduleExpr: string | null;
+  readonly scheduleEnabled: boolean | null;
+}
+
+export interface NewDreamRun {
+  readonly baseSha: string;
+  readonly batchStartRowid: number;
+  readonly batchEndRowid: number;
+}
+
+export interface CompletedDreamRun {
+  readonly gitCommitSha: string | null;
+  readonly batchEndRowid: number;
+  readonly summary: string | null;
+}
 
 export interface SearchHistoryOptions {
   readonly discordChannelId?: string | undefined;
@@ -257,6 +306,145 @@ const makeGatewayDb = Effect.gen(function* () {
     `,
   });
 
+  const findDreamState = SqlSchema.findOne({
+    Request: Schema.Void,
+    Result: DreamState,
+    execute: () => sql`SELECT * FROM dream_state WHERE id = 1`,
+  });
+
+  const seedDreamState = SqlSchema.void({
+    Request: Schema.Struct({
+      enabledAt: Schema.DateTimeUtcFromString,
+      cutoff: Schema.DateTimeUtcFromString,
+    }),
+    execute: ({ enabledAt, cutoff }) => sql`
+      INSERT OR IGNORE INTO dream_state (id, enabled_at, last_processed_rowid)
+      VALUES (
+        1,
+        ${enabledAt},
+        COALESCE(
+          (SELECT MIN(rowid) - 1 FROM message_map WHERE created_at >= ${cutoff}),
+          (SELECT COALESCE(MAX(rowid), 0) FROM message_map)
+        )
+      )
+    `,
+  });
+
+  const writeDreamSchedule = SqlSchema.findOne({
+    Request: Schema.Struct({
+      scheduleExpr: Schema.NullOr(Schema.String),
+      scheduleEnabled: Schema.NullOr(Schema.BooleanFromBit),
+    }),
+    Result: DreamState,
+    execute: ({ scheduleExpr, scheduleEnabled }) => sql`
+      UPDATE dream_state SET schedule_expr = ${scheduleExpr}, schedule_enabled = ${scheduleEnabled}
+      WHERE id = 1
+      RETURNING *
+    `,
+  });
+
+  const writeOverdueAlertAt = SqlSchema.void({
+    Request: Schema.DateTimeUtcFromString,
+    execute: (at) => sql`UPDATE dream_state SET last_overdue_alert_at = ${at} WHERE id = 1`,
+  });
+
+  const insertDreamRun = SqlSchema.findOne({
+    Request: Schema.Struct({
+      startedAt: Schema.DateTimeUtcFromString,
+      baseSha: Schema.String,
+      batchStartRowid: Schema.Int,
+      batchEndRowid: Schema.Int,
+    }),
+    Result: DreamRun,
+    execute: (run) => sql`
+      INSERT INTO dream_runs ${sql.insert({ ...run, status: "inferring" })}
+      RETURNING *
+    `,
+  });
+
+  const updateDreamRunApplying = SqlSchema.void({
+    Request: Schema.Int,
+    execute: (id) => sql`
+      UPDATE dream_runs SET status = 'applying' WHERE id = ${id} AND status = 'inferring'
+    `,
+  });
+
+  const updateDreamRunCompleted = SqlSchema.void({
+    Request: Schema.Struct({
+      id: Schema.Int,
+      finishedAt: Schema.DateTimeUtcFromString,
+      gitCommitSha: Schema.NullOr(Schema.String),
+      summary: Schema.NullOr(Schema.String),
+    }),
+    execute: ({ id, finishedAt, gitCommitSha, summary }) => sql`
+      UPDATE dream_runs
+      SET status = 'completed', finished_at = ${finishedAt},
+        git_commit_sha = ${gitCommitSha}, summary = ${summary}
+      WHERE id = ${id}
+    `,
+  });
+
+  const advanceDreamCursor = SqlSchema.void({
+    Request: Schema.Int,
+    execute: (rowid) => sql`
+      UPDATE dream_state SET last_processed_rowid = MAX(last_processed_rowid, ${rowid})
+      WHERE id = 1
+    `,
+  });
+
+  const updateDreamRunFailed = SqlSchema.void({
+    Request: Schema.Struct({
+      id: Schema.Int,
+      finishedAt: Schema.DateTimeUtcFromString,
+      errorCode: Schema.String,
+    }),
+    execute: ({ id, finishedAt, errorCode }) => sql`
+      UPDATE dream_runs SET status = 'failed', finished_at = ${finishedAt}, error_code = ${errorCode}
+      WHERE id = ${id} AND status IN ('inferring', 'applying')
+    `,
+  });
+
+  const findLastCompletedDreamRun = SqlSchema.findOneOption({
+    Request: Schema.Void,
+    Result: DreamRun,
+    execute: () => sql`
+      SELECT * FROM dream_runs WHERE status = 'completed' ORDER BY id DESC LIMIT 1
+    `,
+  });
+
+  const findActiveDreamRun = SqlSchema.findOneOption({
+    Request: Schema.Void,
+    Result: DreamRun,
+    execute: () => sql`
+      SELECT * FROM dream_runs WHERE status IN ('inferring', 'applying') ORDER BY id DESC LIMIT 1
+    `,
+  });
+
+  const findActiveDreamRuns = SqlSchema.findAll({
+    Request: Schema.Void,
+    Result: DreamRun,
+    execute: () => sql`
+      SELECT * FROM dream_runs WHERE status IN ('inferring', 'applying') ORDER BY id
+    `,
+  });
+
+  const findLatestDreamRunId = SqlSchema.findOne({
+    Request: Schema.Void,
+    Result: Schema.Struct({ id: Schema.NullOr(Schema.Int) }),
+    execute: () => sql`SELECT MAX(id) AS id FROM dream_runs`,
+  });
+
+  const findMessagesAfterRowid = SqlSchema.findAll({
+    Request: Schema.Struct({ afterRowid: Schema.Int, limit: Limit }),
+    Result: DreamMessage,
+    execute: ({ afterRowid, limit }) => sql`
+      SELECT rowid AS rowid, * FROM message_map
+      WHERE rowid > ${afterRowid}
+      ORDER BY rowid
+      LIMIT ${limit}
+    `,
+  });
+
   const ping = Effect.fn("GatewayDb.ping")(
     () => sql`SELECT 1`.pipe(Effect.asVoid),
     toDbError("ping"),
@@ -388,6 +576,89 @@ const makeGatewayDb = Effect.gen(function* () {
     toDbError("getUnfinishedTurn"),
   );
 
+  const getDreamState = Effect.fn("GatewayDb.getDreamState")(function* () {
+    const now = yield* DateTime.now;
+    const cutoff = DateTime.subtractDuration(now, DREAM_SEED_WINDOW);
+    yield* seedDreamState({ enabledAt: now, cutoff });
+    return yield* findDreamState();
+  }, toDbError("getDreamState"));
+
+  const updateDreamSchedule = Effect.fn("GatewayDb.updateDreamSchedule")(function* (
+    schedule: DreamSchedule,
+  ) {
+    yield* getDreamState();
+    return yield* writeDreamSchedule(schedule);
+  }, toDbError("updateDreamSchedule"));
+
+  const setDreamOverdueAlertAt = Effect.fn("GatewayDb.setDreamOverdueAlertAt")(
+    (at: DateTime.Utc) => writeOverdueAlertAt(at),
+    toDbError("setDreamOverdueAlertAt"),
+  );
+
+  const startDreamRun = Effect.fn("GatewayDb.startDreamRun")(function* (run: NewDreamRun) {
+    const startedAt = yield* DateTime.now;
+    return yield* insertDreamRun({ ...run, startedAt });
+  }, toDbError("startDreamRun"));
+
+  const markDreamRunApplying = Effect.fn("GatewayDb.markDreamRunApplying")(
+    (runId: number) => updateDreamRunApplying(runId),
+    toDbError("markDreamRunApplying"),
+  );
+
+  const completeDreamRunAndAdvanceCursor = Effect.fn("GatewayDb.completeDreamRunAndAdvanceCursor")(
+    function* (runId: number, completed: CompletedDreamRun) {
+      const finishedAt = yield* DateTime.now;
+      yield* sql.withTransaction(
+        Effect.all(
+          [
+            updateDreamRunCompleted({
+              id: runId,
+              finishedAt,
+              gitCommitSha: completed.gitCommitSha,
+              summary: completed.summary,
+            }),
+            advanceDreamCursor(completed.batchEndRowid),
+          ],
+          { discard: true },
+        ),
+      );
+    },
+    toDbError("completeDreamRunAndAdvanceCursor"),
+  );
+
+  const failDreamRun = Effect.fn("GatewayDb.failDreamRun")(function* (
+    runId: number,
+    errorCode: string,
+  ) {
+    const finishedAt = yield* DateTime.now;
+    yield* updateDreamRunFailed({ id: runId, finishedAt, errorCode });
+  }, toDbError("failDreamRun"));
+
+  const getLastCompletedDreamRun = Effect.fn("GatewayDb.getLastCompletedDreamRun")(
+    () => findLastCompletedDreamRun(),
+    toDbError("getLastCompletedDreamRun"),
+  );
+
+  const getActiveDreamRun = Effect.fn("GatewayDb.getActiveDreamRun")(
+    () => findActiveDreamRun(),
+    toDbError("getActiveDreamRun"),
+  );
+
+  const listActiveDreamRuns = Effect.fn("GatewayDb.listActiveDreamRuns")(
+    () => findActiveDreamRuns(),
+    toDbError("listActiveDreamRuns"),
+  );
+
+  const getLatestDreamRunId = Effect.fn("GatewayDb.getLatestDreamRunId")(
+    () => findLatestDreamRunId().pipe(Effect.map(({ id }) => Option.fromNullOr(id))),
+    toDbError("getLatestDreamRunId"),
+  );
+
+  const listMessagesAfterRowid = Effect.fn("GatewayDb.listMessagesAfterRowid")(
+    (afterRowid: number, limit: number) => findMessagesAfterRowid({ afterRowid, limit }),
+    toDbError("listMessagesAfterRowid"),
+  );
+
   return {
     ping,
     getChannelSession,
@@ -406,6 +677,18 @@ const makeGatewayDb = Effect.gen(function* () {
     hasDiscordTurn,
     listUnfinishedTurns,
     getUnfinishedTurn,
+    getDreamState,
+    updateDreamSchedule,
+    setDreamOverdueAlertAt,
+    startDreamRun,
+    markDreamRunApplying,
+    completeDreamRunAndAdvanceCursor,
+    failDreamRun,
+    getLastCompletedDreamRun,
+    getActiveDreamRun,
+    listActiveDreamRuns,
+    getLatestDreamRunId,
+    listMessagesAfterRowid,
   };
 });
 
@@ -487,6 +770,24 @@ export class GatewayDb extends Context.Service<
     readonly getUnfinishedTurn: (
       messageOrReplyId: string,
     ) => Effect.Effect<Option.Option<DiscordTurn>, DbError>;
+    readonly getDreamState: () => Effect.Effect<DreamState, DbError>;
+    readonly updateDreamSchedule: (schedule: DreamSchedule) => Effect.Effect<DreamState, DbError>;
+    readonly setDreamOverdueAlertAt: (at: DateTime.Utc) => Effect.Effect<void, DbError>;
+    readonly startDreamRun: (run: NewDreamRun) => Effect.Effect<DreamRun, DbError>;
+    readonly markDreamRunApplying: (runId: number) => Effect.Effect<void, DbError>;
+    readonly completeDreamRunAndAdvanceCursor: (
+      runId: number,
+      completed: CompletedDreamRun,
+    ) => Effect.Effect<void, DbError>;
+    readonly failDreamRun: (runId: number, errorCode: string) => Effect.Effect<void, DbError>;
+    readonly getLastCompletedDreamRun: () => Effect.Effect<Option.Option<DreamRun>, DbError>;
+    readonly getActiveDreamRun: () => Effect.Effect<Option.Option<DreamRun>, DbError>;
+    readonly listActiveDreamRuns: () => Effect.Effect<ReadonlyArray<DreamRun>, DbError>;
+    readonly getLatestDreamRunId: () => Effect.Effect<Option.Option<number>, DbError>;
+    readonly listMessagesAfterRowid: (
+      afterRowid: number,
+      limit: number,
+    ) => Effect.Effect<ReadonlyArray<DreamMessage>, DbError>;
   }
 >()("@beansie/server/storage/GatewayDb") {
   static readonly layerSql = Layer.effect(GatewayDb, makeGatewayDb);

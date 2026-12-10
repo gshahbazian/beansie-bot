@@ -107,11 +107,45 @@ const addSourceChannelId = Effect.gen(function* () {
   `;
 });
 
+const createDreamRuns = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+
+  yield* sql`
+    CREATE TABLE dream_state (
+      id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+      enabled_at TEXT NOT NULL,
+      last_processed_rowid INTEGER NOT NULL,
+      last_overdue_alert_at TEXT,
+      schedule_expr TEXT,
+      schedule_enabled INTEGER CHECK (schedule_enabled IN (0, 1))
+    )
+  `;
+  yield* sql`
+    CREATE TABLE dream_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      base_sha TEXT,
+      batch_start_rowid INTEGER NOT NULL,
+      batch_end_rowid INTEGER NOT NULL,
+      git_commit_sha TEXT,
+      summary TEXT,
+      status TEXT NOT NULL CHECK (status IN ('inferring', 'applying', 'completed', 'failed')),
+      error_code TEXT
+    )
+  `;
+  yield* sql`
+    CREATE INDEX dream_runs_active ON dream_runs (status)
+    WHERE status IN ('inferring', 'applying')
+  `;
+});
+
 export const runGatewayMigrations = SqliteMigrator.run({
   loader: SqliteMigrator.fromRecord({
     "0001_create_sessions_and_messages": createSessionsAndMessages,
     "0002_create_discord_turns": createDiscordTurns,
     "0003_add_catchup_cursor": addCatchupCursor,
     "0004_add_source_channel_id": addSourceChannelId,
+    "0005_create_dream_runs": createDreamRuns,
   }),
 });

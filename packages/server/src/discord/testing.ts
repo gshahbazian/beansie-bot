@@ -5,6 +5,7 @@ import { ChannelType, MessageType, SnowflakeUtil } from "discord.js";
 import { ConfigProvider, Effect, FileSystem, Layer, Logger, Option, Schedule } from "effect";
 
 import { AppConfig } from "../config.ts";
+import { DreamService } from "../memory/dream.ts";
 import { MemoryStore } from "../memory/store.ts";
 import { CliStatusBus } from "../runtime/cli-providers/status.ts";
 import { HostEnvironment } from "../runtime/host-env.ts";
@@ -236,6 +237,7 @@ discord:
   allowedUserIds: ["${OWNER}"]
 models:
   default: faux/small
+  dream: faux/large
   channels:
     research: faux/large
 `,
@@ -254,6 +256,7 @@ models:
     Layer.provideMerge(DiscordRouter.layer),
     Layer.provideMerge(ChannelSessions.layer),
     Layer.provideMerge(discord.layer),
+    Layer.provideMerge(DreamService.layer),
     Layer.provideMerge(PiDurableService.layer),
     Layer.provideMerge(Layer.mergeAll(GatewayDb.layer, Transcripts.layer, MemoryStore.layer)),
     Layer.provideMerge(BackendRouter.layerModels(models)),

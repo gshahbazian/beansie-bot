@@ -1,6 +1,18 @@
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { Config, Context, Effect, FileSystem, Layer, Option, Path, Schema } from "effect";
+import {
+  Config,
+  Context,
+  Cron,
+  DateTime,
+  Effect,
+  FileSystem,
+  Layer,
+  Option,
+  Path,
+  Result,
+  Schema,
+} from "effect";
 import { parse as parseYaml, YAMLParseError } from "yaml";
 
 import { DiscordId } from "./discord-id.ts";
@@ -10,7 +22,24 @@ const DEFAULT_CONFIG_FILE = "~/.config/beansie-bot/config.yaml";
 const DEFAULT_DATA_DIR = "~/.local/share/beansie-bot";
 const DEFAULT_MODEL = "google/gemini-4-neon";
 const DEFAULT_DREAM_MODEL = "anthropic/claude-opus-5-5";
+export const DEFAULT_DREAM_SCHEDULE = "0 3 * * *";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+
+export const parseDreamSchedule = (
+  expression: string,
+  now?: DateTime.DateTime,
+): Result.Result<Cron.Cron, string> => {
+  const parsed = Cron.parse(expression, DateTime.zoneMakeLocal());
+  if (Result.isFailure(parsed)) {
+    return Result.fail(parsed.failure.message);
+  }
+  try {
+    Cron.next(parsed.success, now);
+  } catch (error) {
+    return Result.fail(error instanceof Error ? error.message : String(error));
+  }
+  return Result.succeed(parsed.success);
+};
 
 const ModelId = Schema.String.check(
   Schema.isPattern(/^[^\s/]+\/\S+$/u, {
@@ -26,6 +55,7 @@ const DiscordConfig = Schema.Struct({
   botToken: Schema.optional(BotToken),
   guildId: Schema.optional(DiscordId),
   alertsChannelId: Schema.optional(DiscordId),
+  dreamLogChannelId: Schema.optional(DiscordId),
   allowedUserIds: Schema.NullOr(Schema.Array(DiscordId)).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
@@ -39,12 +69,19 @@ const ModelsConfig = Schema.Struct({
   ),
 });
 
+const DreamConfig = Schema.Struct({
+  schedule: Schema.NullOr(Schema.String).pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_DREAM_SCHEDULE)),
+  ),
+});
+
 const ConfigFile = Schema.Struct({
   host: Schema.NonEmptyString.pipe(Schema.withDecodingDefault(Effect.succeed("127.0.0.1"))),
   port: Schema.Port.pipe(Schema.withDecodingDefault(Effect.succeed(4242))),
   dataDir: Schema.NonEmptyString.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_DATA_DIR))),
   discord: Schema.NullOr(DiscordConfig).pipe(Schema.withDecodingDefault(emptySection)),
   models: Schema.NullOr(ModelsConfig).pipe(Schema.withDecodingDefault(emptySection)),
+  dream: Schema.NullOr(DreamConfig).pipe(Schema.withDecodingDefault(emptySection)),
 });
 
 interface NormalizedConfigFile {
@@ -55,12 +92,16 @@ interface NormalizedConfigFile {
     readonly botToken: (typeof BotToken)["Type"] | undefined;
     readonly guildId: string | undefined;
     readonly alertsChannelId: string | undefined;
+    readonly dreamLogChannelId: string | undefined;
     readonly allowedUserIds: ReadonlyArray<string>;
   };
   readonly models: {
     readonly default: string;
     readonly dream: string;
     readonly channels: Readonly<Record<string, string>>;
+  };
+  readonly dream: {
+    readonly schedule: string | null;
   };
 }
 
@@ -109,12 +150,16 @@ const normalizeConfigFile = (raw: typeof ConfigFile.Type): NormalizedConfigFile 
     botToken: raw.discord?.botToken,
     guildId: raw.discord?.guildId,
     alertsChannelId: raw.discord?.alertsChannelId,
+    dreamLogChannelId: raw.discord?.dreamLogChannelId,
     allowedUserIds: raw.discord?.allowedUserIds ?? [],
   },
   models: {
     default: raw.models?.default ?? DEFAULT_MODEL,
     dream: raw.models?.dream ?? DEFAULT_DREAM_MODEL,
     channels: raw.models?.channels ?? {},
+  },
+  dream: {
+    schedule: raw.dream === null ? DEFAULT_DREAM_SCHEDULE : raw.dream.schedule,
   },
 });
 
@@ -164,12 +209,16 @@ const envOverlay = (file: NormalizedConfigFile) =>
       alertsChannelId: Config.schema(DiscordId, "DISCORD_ALERTS_CHANNEL_ID").pipe(
         Config.withDefault(file.discord.alertsChannelId),
       ),
+      dreamLogChannelId: Config.schema(DiscordId, "DISCORD_DREAM_LOG_CHANNEL_ID").pipe(
+        Config.withDefault(file.discord.dreamLogChannelId),
+      ),
       allowedUserIds: Config.Array(
         Schema.Trim.pipe(Schema.decodeTo(DiscordId)),
         "ALLOWED_USER_IDS",
       ).pipe(Config.withDefault(file.discord.allowedUserIds)),
     }),
     models: Config.succeed(file.models),
+    dream: Config.succeed(file.dream),
   });
 
 const loadConfig = Effect.fnUntraced(function* (baseDir: string, defaultConfigFile: string) {
@@ -180,6 +229,15 @@ const loadConfig = Effect.fnUntraced(function* (baseDir: string, defaultConfigFi
     return yield* new ConfigError({
       message: `host must be a loopback address (127.0.0.1, ::1, or localhost), got "${config.host}"`,
     });
+  }
+  const { schedule } = config.dream;
+  if (schedule !== null) {
+    const parsed = parseDreamSchedule(schedule);
+    if (Result.isFailure(parsed)) {
+      return yield* new ConfigError({
+        message: `dream.schedule "${schedule}" is not a valid cron expression: ${parsed.failure}`,
+      });
+    }
   }
   return { ...config, dataDir: resolvePath(baseDir, config.dataDir, path) };
 });

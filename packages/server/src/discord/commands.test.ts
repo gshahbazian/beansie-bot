@@ -256,4 +256,36 @@ describe("DiscordCommands", () => {
 
     await runScoped(program);
   }, 20_000);
+
+  it("runs /dream on demand with a reply that keeps the commit and diff stat within 2000 chars", async () => {
+    const program = Effect.gen(function* () {
+      const { discord, faux, layer } = yield* setupDiscord();
+      const general = discord.addChannel("general");
+      const output = {
+        memoryMd: "# Memory\n\n- Likes short answers",
+        projectsMd: "# Projects",
+        environmentMd: "# Environment",
+        shortTermMd: "# Short-Term Memory",
+        changelog: "- Promoted a preference",
+        summary: `Learned a preference. ${"more ".repeat(1000)}`,
+      };
+      faux.setResponses([echoPrompts, fauxAssistantMessage(JSON.stringify(output))]);
+
+      yield* Effect.gen(function* () {
+        yield* recoverTurns;
+        yield* handle(discord.post(general, "I like short answers"));
+
+        const reply = yield* runCommand(general, "dream");
+        expect(reply.length).toBeLessThanOrEqual(2000);
+        expect(reply).toMatch(/^🌙 \*\*Dream run #1 complete\*\*\n\nLearned a preference\./u);
+        expect(reply).toMatch(/\*\*Commit:\*\* `[0-9a-f]{12}`\n```\n[^]*MEMORY\.md/u);
+
+        expect(yield* runCommand(general, "dream")).toBe(
+          "🌙 Dream run #2: Nothing new to consolidate.",
+        );
+      }).pipe(Effect.provide(layer));
+    });
+
+    await runScoped(program);
+  }, 20_000);
 });

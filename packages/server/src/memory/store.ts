@@ -285,6 +285,7 @@ const makeMemoryStore = Effect.fnUntraced(function* (root: string) {
   if (!hasRepo) {
     yield* git("init", "-q");
   }
+  yield* fs.remove(path.join(root, ".git", "index.lock"), { force: true }).pipe(Effect.ignore);
   yield* git("config", "user.name", BOT_NAME);
   yield* git("config", "user.email", BOT_EMAIL);
   const hasHead = yield* git("rev-parse", "--verify", "HEAD").pipe(

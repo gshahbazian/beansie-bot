@@ -48,6 +48,7 @@ const runInMemory = <A, E>(effect: Effect.Effect<A, E, GatewayDb | SqlClient.Sql
 
 describe("GatewayDb", () => {
   it("keeps data across reopens with durable pragmas and migrations applied once", async () => {
+    const note = { discordChannelId: THREAD, requestId: "start:1", content: "Started thread 1" };
     const reopen = Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -57,15 +58,16 @@ describe("GatewayDb", () => {
         Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord({ DATA_DIR: "./data" }))),
       );
 
-      yield* GatewayDb.use((db) => db.upsertChannelSession(channelSession)).pipe(
-        Effect.provide(configuredLayer),
-      );
+      yield* GatewayDb.use((db) =>
+        db.upsertChannelSession(channelSession).pipe(Effect.andThen(db.enqueuePassiveNote(note))),
+      ).pipe(Effect.provide(configuredLayer));
 
       return yield* Effect.gen(function* () {
         const db = yield* GatewayDb;
         const sql = yield* SqlClient.SqlClient;
         return {
           session: Option.getOrThrow(yield* db.getChannelSession(GENERAL)),
+          notes: yield* db.listPendingPassiveNotes(THREAD),
           journalMode: yield* sql`PRAGMA journal_mode`,
           synchronous: yield* sql`PRAGMA synchronous`,
           foreignKeys: yield* sql`PRAGMA foreign_keys`,
@@ -80,6 +82,7 @@ describe("GatewayDb", () => {
 
     expect(result).toMatchObject({
       session: channelSession,
+      notes: [note],
       journalMode: [{ journalMode: "wal" }],
       synchronous: [{ synchronous: 2 }],
       foreignKeys: [{ foreignKeys: 1 }],
@@ -90,6 +93,7 @@ describe("GatewayDb", () => {
         { migrationId: 4 },
         { migrationId: 5 },
         { migrationId: 6 },
+        { migrationId: 7 },
       ],
     });
   });

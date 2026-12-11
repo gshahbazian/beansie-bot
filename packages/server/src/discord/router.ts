@@ -12,8 +12,9 @@ import {
   Order,
   Schedule,
   Semaphore,
+  Stream,
 } from "effect";
-import type { FileSystem, Path, Stream } from "effect";
+import type { FileSystem, Path } from "effect";
 
 import { AppConfig } from "../config.ts";
 import { errorForLog } from "../logging.ts";
@@ -184,7 +185,12 @@ const makeDiscordRouter = Effect.gen(function* () {
     const shared = { discordChannelId: message.channel.id, sessionId };
     return {
       accepted: (entryId: string) =>
-        recordUserMessage(message, sessionId, entryId).pipe(
+        db.settleClaimedPassiveNotes(message.channel.id, message.id).pipe(
+          Effect.retry({ times: 1, schedule: Schedule.exponential("200 millis") }),
+          Effect.catch((error) =>
+            Effect.logWarning("Could not settle claimed conversation notes", errorForLog(error)),
+          ),
+          Effect.andThen(recordUserMessage(message, sessionId, entryId)),
           Effect.andThen(advanceCursor(message, turnGeneration)),
         ),
       replyCreated: (replyMessageId: string) => db.setTurnReply(message.id, replyMessageId),
@@ -207,11 +213,61 @@ const makeDiscordRouter = Effect.gen(function* () {
     yield* react({ channelId: message.channel.id, messageId: message.id }, "failed");
   });
 
+  const resumeSubmittedTurn = Effect.fnUntraced(function* (target: TurnTarget) {
+    const { message, sessionId } = target;
+    const resumed = yield* pi.resumeTurn(sessionId, message.id);
+    if (Option.isNone(resumed)) {
+      return Option.none<StartedTurn>();
+    }
+    yield* sessions.reconcileClaim(message.channel.id, sessionId, message.id);
+    return Option.some<StartedTurn>({ ...target, events: resumed.value.events });
+  });
+
   const startTurn = Effect.fnUntraced(function* (target: TurnTarget) {
     const { message, sessionId } = target;
+    const channelId = message.channel.id;
     const input = yield* buildUserInput(message);
-    const events = yield* pi.startTurn(sessionId, input, { requestId: message.id });
-    return { ...target, events } satisfies StartedTurn;
+    const pending = yield* db
+      .claimPendingPassiveNotes(channelId, message.id)
+      .pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not claim pending conversation notes", errorForLog(error)).pipe(
+            Effect.as([]),
+          ),
+        ),
+      );
+    const notes = pending.map(({ content }) => ({ type: "text" as const, text: content }));
+    const userInput =
+      notes.length === 0
+        ? input
+        : [
+            ...notes,
+            ...(typeof input === "string" ? [{ type: "text" as const, text: input }] : input),
+          ];
+    return yield* pi.startTurn(sessionId, userInput, { requestId: message.id }).pipe(
+      Effect.map((events) => ({ ...target, events }) satisfies StartedTurn),
+      Effect.catch(
+        Effect.fnUntraced(function* (error) {
+          if (isShutdown(error)) {
+            return yield* error;
+          }
+          const resumed = yield* retryRecovery(resumeSubmittedTurn(target)).pipe(
+            Effect.tapError((failure) =>
+              Effect.logWarning(
+                "Could not verify the Discord turn submission",
+                errorForLog(failure),
+              ),
+            ),
+            Effect.mapError(() => error),
+          );
+          if (Option.isSome(resumed)) {
+            return resumed.value;
+          }
+          yield* sessions.reconcileClaim(channelId, sessionId, message.id);
+          return yield* error;
+        }),
+      ),
+    );
   });
 
   const isIngested = Effect.fnUntraced(function* (message: TurnMessage) {
@@ -352,7 +408,11 @@ const makeDiscordRouter = Effect.gen(function* () {
           channelId: message.channel.id,
           messageId: message.id,
           replyMessageId: turn.replyMessageId,
-          events: turn.events,
+          events: turn.events.pipe(
+            Stream.tapError(() =>
+              sessions.reconcileClaim(message.channel.id, turn.sessionId, message.id),
+            ),
+          ),
         },
         recorderFor(turn),
       ).pipe(
@@ -472,6 +532,9 @@ const makeDiscordRouter = Effect.gen(function* () {
       Effect.asSome,
       Effect.catchIf(isUnavailable, () =>
         Effect.logWarning("Skipping an unfinished turn: its message is gone").pipe(
+          Effect.andThen(
+            sessions.reconcileClaim(turn.discordChannelId, turn.sessionId, turn.discordMessageId),
+          ),
           Effect.andThen(db.completeTurn(turn.discordMessageId, "message_deleted")),
           Effect.as(Option.none<FetchedMessage>()),
         ),
@@ -490,13 +553,14 @@ const makeDiscordRouter = Effect.gen(function* () {
   });
 
   const readmitTurn = Effect.fnUntraced(function* (message: FetchedMessage, target: TurnTarget) {
-    const resumed = yield* pi.resumeTurn(target.sessionId, message.id);
+    const resumed = yield* resumeSubmittedTurn(target);
     if (Option.isSome(resumed)) {
-      return Option.some<StartedTurn>({ ...target, events: resumed.value });
+      return resumed;
     }
     if (yield* isStillAllowed(message)) {
       return Option.some(yield* startTurn(target));
     }
+    yield* sessions.reconcileClaim(message.channel.id, target.sessionId, message.id);
     yield* Effect.logWarning("Skipping an unfinished turn: its message is no longer allowed");
     yield* db.completeTurn(message.id, "disallowed");
     return Option.none<StartedTurn>();
@@ -529,6 +593,9 @@ const makeDiscordRouter = Effect.gen(function* () {
       return logged;
     }
     return logged.pipe(
+      Effect.andThen(
+        sessions.reconcileClaim(turn.discordChannelId, turn.sessionId, turn.discordMessageId),
+      ),
       Effect.andThen(db.completeTurn(turn.discordMessageId, "recovery_failed")),
       Effect.catch((error_) =>
         Effect.logError("Could not settle an abandoned turn", errorForLog(error_)),

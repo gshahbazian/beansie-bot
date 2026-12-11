@@ -4,20 +4,23 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/provid
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { Effect, Option, Redacted, Schema } from "effect";
+import { Effect, Fiber, Option, Redacted, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from "node:http";
 import type { Message } from "@earendil-works/pi-ai";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 
 import {
+  echoPrompts,
   recoverTurns,
   getBinding,
   handle,
+  longAnswer,
   runAutocomplete,
   runScoped,
   runVisibleCommand,
   setupDiscord,
+  waitUntil,
 } from "../discord/testing.ts";
 import { PiDurableService } from "../runtime/pi-durable.ts";
 import { T3_NOT_CONFIGURED, T3CodeService } from "./client.ts";
@@ -284,6 +287,8 @@ const reportStart: FauxResponseFactory = ({ messages }) => {
   return fauxAssistantMessage(`Started ${link}`);
 };
 
+const mentionedThreadIds = (text: string) => text.match(/threadId: thread-\d+/gu);
+
 describe("T3CodeService", () => {
   it("calls T3 Code's MCP tools with auth, validates launches, and reconnects after a restart", async () => {
     const program = Effect.gen(function* () {
@@ -548,6 +553,76 @@ describe("T3CodeService", () => {
         message: "y",
       }).pipe(Effect.provide(offline.layer));
       expect(disabled.reply).toBe(T3_NOT_CONFIGURED);
+    });
+
+    await runScoped(program);
+  }, 20_000);
+
+  it("replays launches from unbound and busy channels in order, even after withdrawing a follow-up", async () => {
+    const program = Effect.gen(function* () {
+      const mock = yield* startMockT3;
+      const { discord, faux, layer } = yield* setupDiscord({
+        T3_MCP_URL: mock.url,
+        T3_MCP_TOKEN: TOKEN,
+      });
+      const general = discord.addChannel("general");
+      let firstPrompt = "";
+      let followupInput: Message | undefined;
+      faux.setResponses([
+        async (...args) => {
+          const answer = await echoPrompts(...args);
+          firstPrompt = answer.content
+            .flatMap((block) => (block.type === "text" ? [block.text] : []))
+            .join("");
+          return longAnswer(20_000);
+        },
+        (...args) => {
+          followupInput = args[0].messages.at(-1);
+          return echoPrompts(...args);
+        },
+        echoPrompts,
+      ]);
+      const launch = (title: string) =>
+        runVisibleCommand(general, "t3 start", { title, message: title, scratch: "true" });
+
+      yield* Effect.gen(function* () {
+        yield* recoverTurns;
+        expect((yield* launch("First")).reply).toContain("thread-1");
+        expect(yield* getBinding(general)).toBeUndefined();
+
+        const first = yield* Effect.forkChild(handle(discord.post(general, "first turn")));
+        yield* waitUntil(() => firstPrompt !== "");
+        expect(mentionedThreadIds(firstPrompt)).toEqual(["threadId: thread-1"]);
+
+        expect((yield* launch("Second")).reply).toContain("thread-2");
+        expect((yield* launch("Third")).reply).toContain("thread-3");
+        const withdrawn = discord.post(general, "withdraw this follow-up");
+        const queued = yield* Effect.forkChild(handle(withdrawn));
+        yield* waitUntil(() => withdrawn.reactionLog.includes("👀"));
+        expect((yield* runVisibleCommand(general, "stop")).reply).toBe("Stopped.");
+
+        const followup = discord.post(general, "what threads have I started?");
+        yield* handle(followup);
+        yield* Fiber.join(first);
+        yield* Fiber.join(queued);
+        expect(discord.replyTo(withdrawn)?.content).toBe("Stopped.");
+        const expected = ["threadId: thread-1", "threadId: thread-2", "threadId: thread-3"];
+        const answer = discord.replyTo(followup)?.content ?? "";
+        expect(mentionedThreadIds(answer)).toEqual(expected);
+        expect(answer).not.toContain(withdrawn.content);
+        expect(followupInput).toMatchObject({
+          role: "user",
+          content: [
+            { type: "text", text: expect.stringContaining("threadId: thread-2") },
+            { type: "text", text: expect.stringContaining("threadId: thread-3") },
+            { type: "text", text: followup.content },
+          ],
+        });
+
+        const again = discord.post(general, "and again?");
+        yield* handle(again);
+        expect(mentionedThreadIds(discord.replyTo(again)?.content ?? "")).toEqual(expected);
+      }).pipe(Effect.provide(layer));
     });
 
     await runScoped(program);

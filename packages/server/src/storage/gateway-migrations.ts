@@ -173,6 +173,24 @@ const createScheduledJobs = Effect.gen(function* () {
   `;
 });
 
+const createPassiveNotes = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    CREATE TABLE passive_notes (
+      id INTEGER PRIMARY KEY,
+      discord_channel_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      content TEXT,
+      claimed_by TEXT,
+      UNIQUE (discord_channel_id, request_id)
+    )
+  `;
+  yield* sql`
+    CREATE INDEX passive_notes_pending ON passive_notes (discord_channel_id, claimed_by, id)
+    WHERE content IS NOT NULL
+  `;
+});
+
 export const runGatewayMigrations = SqliteMigrator.run({
   loader: SqliteMigrator.fromRecord({
     "0001_create_sessions_and_messages": createSessionsAndMessages,
@@ -181,5 +199,6 @@ export const runGatewayMigrations = SqliteMigrator.run({
     "0004_add_source_channel_id": addSourceChannelId,
     "0005_create_dream_runs": createDreamRuns,
     "0006_create_scheduled_jobs": createScheduledJobs,
+    "0007_create_passive_notes": createPassiveNotes,
   }),
 });

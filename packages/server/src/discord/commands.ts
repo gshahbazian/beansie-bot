@@ -556,14 +556,12 @@ const makeDiscordCommands = Effect.gen(function* () {
     yield* request.editReply(`Model set to \`${modelId}\` (${source})`);
   });
 
-  const stopTurn = Effect.fnUntraced(function* (request: CommandRequest, channel: DiscordChannel) {
-    const binding = yield* db.getChannelSession(channel.id);
-    const unfinished = yield* db.listUnfinishedTurns();
-    const sessionIds = new Set(
-      unfinished
-        .filter((turn) => turn.discordChannelId === channel.id)
-        .map((turn) => turn.sessionId),
+  const stopChannelTurns = Effect.fnUntraced(function* (channelId: string) {
+    const binding = yield* db.getChannelSession(channelId);
+    const unfinished = (yield* db.listUnfinishedTurns()).filter(
+      (turn) => turn.discordChannelId === channelId,
     );
+    const sessionIds = new Set(unfinished.map((turn) => turn.sessionId));
     if (Option.isSome(binding)) {
       sessionIds.add(binding.value.sessionId);
     }
@@ -579,8 +577,17 @@ const makeDiscordCommands = Effect.gen(function* () {
     yield* Effect.forEach(busySessions, ({ sessionId }) => pi.abortTurn(sessionId), {
       concurrency: "unbounded",
     });
-    yield* request.editReply("Stopped.");
+    const stoppedSessions = new Set(busySessions.map(({ sessionId }) => sessionId));
+    yield* Effect.forEach(
+      unfinished.filter(({ sessionId }) => stoppedSessions.has(sessionId)),
+      ({ sessionId, discordMessageId }) =>
+        sessions.reconcileClaim(channelId, sessionId, discordMessageId, "keep"),
+      { discard: true },
+    );
   });
+
+  const stopTurn = (request: CommandRequest, channel: DiscordChannel) =>
+    stopChannelTurns(channel.id).pipe(Effect.andThen(request.editReply("Stopped.")));
 
   const summarizeBranch = Effect.fnUntraced(function* (entries: ReadonlyArray<CommittedEntry>) {
     const messages = entries.flatMap((entry) => entry.messages);
@@ -863,27 +870,19 @@ const makeDiscordCommands = Effect.gen(function* () {
     return yield* findProject(defaultPath);
   });
 
-  const noteT3Launch = Effect.fnUntraced(
-    function* (channelId: string, { threadId, title, link }: T3LaunchResult, message: string) {
-      const binding = yield* db.getChannelSession(channelId);
-      if (Option.isNone(binding)) {
-        return;
-      }
-      const note = [
+  const noteT3Launch = (
+    discordChannelId: string,
+    { threadId, title, link }: T3LaunchResult,
+    message: string,
+  ) =>
+    db.enqueuePassiveNote({
+      discordChannelId,
+      requestId: `t3-start:${threadId}`,
+      content: [
         `[/t3 start]: I started the T3 Code thread "${title}" (threadId: ${threadId}, link: ${link}) with this task:`,
         message,
-      ].join("\n");
-      yield* sessions.withLock(
-        channelId,
-        pi.appendPassiveUserMessage(binding.value.sessionId, note, {
-          requestId: `t3-start:${threadId}`,
-        }),
-      );
-    },
-    Effect.catch((error) =>
-      Effect.logWarning("Could not note the T3 launch in the conversation", errorForLog(error)),
-    ),
-  );
+      ].join("\n"),
+    });
 
   const startT3Thread = Effect.fnUntraced(function* (
     request: CommandRequest,
@@ -911,8 +910,25 @@ const makeDiscordCommands = Effect.gen(function* () {
       worktree,
       branch,
     });
-    yield* request.editReply(formatT3Started(launched, branch));
-    yield* noteT3Launch(channel.id, launched, message);
+    yield* noteT3Launch(channel.id, launched, message).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not save the T3 launch note", errorForLog(error)),
+      ),
+    );
+    yield* request
+      .editReply(formatT3Started(launched, branch))
+      .pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not send the T3 launch confirmation", errorForLog(error)),
+        ),
+      );
+    yield* sessions
+      .withLock(channel.id, sessions.flushPassiveNotes(channel.id))
+      .pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not flush pending conversation notes", errorForLog(error)),
+        ),
+      );
   });
 
   const listT3Projects = Effect.fnUntraced(function* (request: CommandRequest) {

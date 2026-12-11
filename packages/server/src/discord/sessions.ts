@@ -2,6 +2,7 @@ import { ChannelType } from "discord.js";
 import { Context, Effect, Layer, Option, Semaphore } from "effect";
 
 import { AppConfig } from "../config.ts";
+import { errorForLog } from "../logging.ts";
 import { BackendRouter, formatModelId } from "../runtime/models.ts";
 import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
@@ -56,6 +57,53 @@ const makeChannelSessions = Effect.gen(function* () {
       locks.set(channelId, lock);
       return lock.withPermit(effect);
     });
+
+  const flushPassiveNotes = Effect.fnUntraced(function* (channelId: string) {
+    const binding = yield* db.getChannelSession(channelId);
+    if (Option.isNone(binding)) {
+      return;
+    }
+    const pending = yield* db.listPendingPassiveNotes(channelId);
+    for (const { requestId, content } of pending) {
+      const written = yield* pi
+        .appendPassiveUserMessage(binding.value.sessionId, content, { requestId })
+        .pipe(
+          Effect.as(true),
+          Effect.catchIf(
+            ({ reason }) => reason === "session_busy",
+            () => Effect.succeed(false),
+          ),
+        );
+      if (!written) {
+        return;
+      }
+      yield* db.settlePassiveNote(channelId, requestId);
+    }
+  });
+
+  const reconcileClaim = Effect.fnUntraced(
+    function* (
+      channelId: string,
+      sessionId: string,
+      messageId: string,
+      whenMissing: "release" | "keep" = "release",
+    ) {
+      const submission = Option.getOrUndefined(yield* pi.findTurnSubmission(sessionId, messageId));
+      if (submission?.entry !== undefined) {
+        yield* db.settleClaimedPassiveNotes(channelId, messageId);
+        return;
+      }
+      if (submission === undefined && whenMissing === "keep") {
+        return;
+      }
+      if (submission === undefined || submission.status === "unanswered") {
+        yield* db.releaseClaimedPassiveNotes(channelId, messageId);
+      }
+    },
+    Effect.catch((error) =>
+      Effect.logWarning("Could not reconcile claimed conversation notes", errorForLog(error)),
+    ),
+  );
 
   const modelKey = ({ id, name, parent }: FreshTarget) =>
     [id, name, parent?.id, parent?.name].find(
@@ -203,6 +251,8 @@ const makeChannelSessions = Effect.gen(function* () {
 
   return {
     withLock,
+    flushPassiveNotes,
+    reconcileClaim,
     effectiveModel,
     resolve,
     setModelOverride,
@@ -220,6 +270,15 @@ export class ChannelSessions extends Context.Service<
       channelId: string,
       effect: Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E, R>;
+    readonly flushPassiveNotes: (
+      channelId: string,
+    ) => Effect.Effect<void, DbError | PiDurableError>;
+    readonly reconcileClaim: (
+      channelId: string,
+      sessionId: string,
+      messageId: string,
+      whenMissing?: "release" | "keep",
+    ) => Effect.Effect<void>;
     readonly effectiveModel: (
       channel: FreshTarget,
       modelOverride: string | null,

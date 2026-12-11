@@ -1,11 +1,13 @@
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { MessageType } from "discord.js";
 import { Effect, Fiber, Option } from "effect";
+import { SqlClient } from "effect/sql";
 import { describe, expect, it } from "vitest";
 
 import { PiDurableService } from "../runtime/pi-durable.ts";
-import { GatewayDb } from "../storage/gateway-db.ts";
+import { GatewayDb, gatewaySqlLayer } from "../storage/gateway-db.ts";
 import { Transcripts } from "../storage/transcripts.ts";
+import { ChannelSessions } from "./sessions.ts";
 import {
   BOT,
   echoPrompts,
@@ -185,15 +187,41 @@ describe("DiscordRouter", () => {
     await runScoped(program);
   }, 20_000);
 
-  it("finishes an interrupted turn after a restart before answering newer messages", async () => {
+  it("carries a note past a failed start and recovers the interrupted turn before newer messages", async () => {
     const program = Effect.gen(function* () {
-      const { discord, faux, layer } = yield* setupDiscord();
+      const { baseDir, discord, faux, layer } = yield* setupDiscord();
       const general = discord.addChannel("general");
+      const rejected = discord.post(general, "rejected");
       const first = discord.post(general, "one");
+      const note = "Started a T3 thread";
+      const sqlLayer = gatewaySqlLayer(`${baseDir}/data/gateway.db`);
       faux.setResponses([longAnswer(20_000)]);
 
       yield* Effect.gen(function* () {
         yield* recoverTurns;
+        yield* SqlClient.SqlClient.use(
+          (sql) => sql`
+            CREATE TRIGGER reject_note_settlement BEFORE UPDATE OF content ON passive_notes
+            WHEN new.content IS NULL
+            BEGIN
+              SELECT RAISE(ABORT, 'interrupted note settlement');
+            END
+          `,
+        ).pipe(Effect.provide(sqlLayer));
+        yield* GatewayDb.use((db) =>
+          db.enqueuePassiveNote({
+            discordChannelId: general.id,
+            requestId: "launch:1",
+            content: note,
+          }),
+        );
+        const sessions = yield* ChannelSessions;
+        const prepared = yield* sessions.prepareFresh(general, null);
+        const missingSessionId = "999999";
+        yield* sessions.bindFresh(general, { ...prepared, sessionId: missingSessionId });
+        yield* handle(rejected);
+        yield* sessions.bindFresh(general, prepared);
+
         yield* Effect.forkScoped(handle(first));
         yield* waitUntil(() => discord.replyTo(first) !== undefined);
       }).pipe(Effect.scoped, Effect.provide(layer));
@@ -202,23 +230,31 @@ describe("DiscordRouter", () => {
       first.content = "edited while offline";
       faux.setResponses([echoPrompts, echoPrompts]);
       yield* Effect.gen(function* () {
+        yield* SqlClient.SqlClient.use((sql) => sql`DROP TRIGGER reject_note_settlement`).pipe(
+          Effect.provide(sqlLayer),
+        );
         const second = discord.post(general, "two");
         const live = yield* Effect.forkChild(handle(second));
         yield* recoverTurns;
         yield* Fiber.join(live);
 
         expect(discord.botMessages(general).map(({ content }) => content)).toEqual([
-          "small heard [one]",
-          "small heard [one | two]",
+          '❌ Unknown session "999999"',
+          `small heard [${note} | one]`,
+          `small heard [${note} | one | two]`,
         ]);
         expect([...first.reactions]).toEqual(["✅"]);
         expect((yield* readTranscripts).map(({ contentText }) => contentText)).toEqual([
           "one",
-          "small heard [one]",
+          `small heard [${note} | one]`,
           "two",
-          "small heard [one | two]",
+          `small heard [${note} | one | two]`,
         ]);
         expect(yield* GatewayDb.use((db) => db.listUnfinishedTurns())).toEqual([]);
+        const notes = yield* SqlClient.SqlClient.use(
+          (sql) => sql`SELECT content FROM passive_notes WHERE request_id = 'launch:1'`,
+        ).pipe(Effect.provide(sqlLayer));
+        expect(notes).toEqual([{ content: null }]);
         const binding = yield* getBinding(general);
         const session = yield* PiDurableService.use((pi) =>
           pi.getSession(binding?.sessionId ?? ""),

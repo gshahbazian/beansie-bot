@@ -37,6 +37,7 @@ const MAX_DETAIL_CHARS = 200;
 const KILL_GRACE = "3 seconds";
 const OUTPUT_DRAIN_GRACE = "1 second";
 const EXIT_GRACE = "5 seconds";
+const TOOL_CONTEXT_TIMEOUT = "3 seconds";
 const MAX_STDERR_CHARS = 2000;
 const PROMPT_TAG =
   /<(?=\/?(?:conversation_history|latest_user_message|user|assistant|tool_result|system_instructions)\b)/giu;
@@ -56,6 +57,7 @@ export interface CliTurnGrant {
   readonly cwd: string;
   readonly turn: Pick<CliToolStatus, "conversationId" | "submissionIds">;
   readonly registerMcpTurn?: Effect.Effect<McpTurnHandle | undefined, BeansieMcpError, Scope.Scope>;
+  readonly preserveToolContext?: (text: string) => Effect.Effect<void>;
 }
 
 export type AuthorizedCliRequest = CliRequest & CliTurnGrant;
@@ -168,6 +170,32 @@ export const toDefaultCliModel = (provider: string, reference: Model<Api>): Mode
 });
 
 export const isCliModel = (model: { readonly api: Api }) => model.api === CLI_API;
+
+export const hasCliToolContext = (
+  message: Message,
+): message is AssistantMessage & { readonly beansieToolContext: string } =>
+  message.role === "assistant" &&
+  "beansieToolContext" in message &&
+  typeof message.beansieToolContext === "string" &&
+  message.beansieToolContext !== "";
+
+export const formatCliToolContext = (text: string) =>
+  `<beansie_tool_log>
+${text.replaceAll(/<(?=\/?beansie_tool_log\b)/giu, "&lt;")}
+</beansie_tool_log>`;
+
+export const includeCliToolContext = (message: Message): Message => {
+  if (!hasCliToolContext(message)) {
+    return message;
+  }
+  return {
+    ...message,
+    content: [
+      { type: "text", text: formatCliToolContext(message.beansieToolContext) },
+      ...message.content,
+    ],
+  };
+};
 
 export const modelArgs = (request: CliRequest) =>
   request.model === DEFAULT_MODEL_ID ? [] : ["--model", request.model];
@@ -340,6 +368,14 @@ class MessageWriter {
     this.#mcp = mcp;
   }
 
+  #terminalMessage() {
+    const beansieToolContext = this.#mcp?.readToolContext();
+    if (beansieToolContext === undefined || beansieToolContext === "") {
+      return this.#message;
+    }
+    return { ...this.#message, beansieToolContext };
+  }
+
   write(event: CliEvent) {
     CliEvent.$match(event, {
       TextDelta: ({ text }) => this.#appendText(text),
@@ -361,30 +397,37 @@ class MessageWriter {
     });
   }
 
-  end(exit: Exit.Exit<void, CliProcessError>, aborted: boolean) {
+  end(
+    exit: Exit.Exit<void, CliProcessError>,
+    aborted: boolean,
+    preserveToolContext: CliTurnGrant["preserveToolContext"],
+  ): Effect.Effect<void> {
     if (aborted) {
-      this.#fail("aborted", "The request was aborted");
-      return;
+      return this.#fail("aborted", "The request was aborted", preserveToolContext);
     }
 
     const finished = CliEvent.$is("Finished")(this.#outcome) ? this.#outcome : undefined;
     const failure = this.#findFailure(exit);
     const ranTools = this.#sawToolUse || this.#mcp?.sawUnsafeToolCall() === true;
     if (failure !== undefined && !ranTools) {
-      this.#fail("error", [failure.message, failure.stderr].filter(Boolean).join(": "));
-      return;
+      return this.#fail(
+        "error",
+        [failure.message, failure.stderr].filter(Boolean).join(": "),
+        preserveToolContext,
+      );
     }
 
     this.#reconcileFinalText(finished?.text ?? "");
     if (failure === undefined) {
       this.#finish(finished?.reason ?? "stop");
-      return;
+      return Effect.void;
     }
     this.#closeBlock();
     this.#appendText(
       `[This turn failed after tools had already run, so it was not retried: ${failure.message}]`,
     );
     this.#finish("stop");
+    return Effect.void;
   }
 
   #findFailure(exit: Exit.Exit<void, CliProcessError>): CliFailure | undefined {
@@ -476,15 +519,32 @@ class MessageWriter {
     this.#closeBlock();
     this.#message.stopReason = reason;
     this.#recordContextSize();
-    this.#stream.push({ type: "done", reason, message: this.#message });
+    this.#stream.push({ type: "done", reason, message: this.#terminalMessage() });
   }
 
-  #fail(reason: "aborted" | "error", errorMessage: string) {
+  #fail(
+    reason: "aborted" | "error",
+    errorMessage: string,
+    preserveToolContext: CliTurnGrant["preserveToolContext"],
+  ) {
     this.#closeBlock();
     this.#message.stopReason = reason;
     this.#message.errorMessage = errorMessage;
     this.#recordContextSize();
-    this.#stream.push({ type: "error", reason, error: this.#message });
+    const error = this.#terminalMessage();
+    const preserved =
+      hasCliToolContext(error) && preserveToolContext !== undefined
+        ? preserveToolContext(error.beansieToolContext).pipe(
+            Effect.interruptible,
+            Effect.timeout(TOOL_CONTEXT_TIMEOUT),
+            Effect.catchTag("TimeoutError", () =>
+              Effect.logWarning("Timed out saving tool results from the failed CLI turn"),
+            ),
+          )
+        : Effect.void;
+    return preserved.pipe(
+      Effect.andThen(Effect.sync(() => this.#stream.push({ type: "error", reason, error }))),
+    );
   }
 
   #recordContextSize() {
@@ -668,9 +728,11 @@ export const createCliProvider = (adapter: CliAdapter, options: CliProviderOptio
           { "beansie.model": `${model.provider}/${model.id}`, "beansie.cli": adapter.id },
           runOutcome,
         ),
+        Effect.onExit((exit) =>
+          writer.end(exit, signal?.aborted === true, request.preserveToolContext),
+        ),
       );
-      const fiber = runFork(run, signal === undefined ? {} : { signal });
-      fiber.addObserver((exit) => writer.end(exit, signal?.aborted === true));
+      runFork(run, signal === undefined ? {} : { signal });
       return events;
     };
     return lazyStream(model, start, undefined, signal);

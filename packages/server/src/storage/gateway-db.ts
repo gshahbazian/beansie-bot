@@ -62,6 +62,13 @@ export type NewDiscordTurn = Pick<
   "discordMessageId" | "discordChannelId" | "sessionId"
 >;
 
+const PassiveNoteKey = Schema.Struct({
+  discordChannelId: DiscordId,
+  requestId: Schema.NonEmptyString,
+});
+const PassiveNote = Schema.Struct({ ...PassiveNoteKey.fields, content: Schema.String });
+export type PassiveNote = typeof PassiveNote.Type;
+
 export const DreamRunStatus = Schema.Literals(["inferring", "applying", "completed", "failed"]);
 
 export const DreamRun = Schema.Struct({
@@ -387,6 +394,35 @@ const makeGatewayDb = Effect.gen(function* () {
     execute: (id) => sql`
       SELECT * FROM discord_turns
       WHERE completed_at IS NULL AND (discord_message_id = ${id} OR reply_message_id = ${id})
+    `,
+  });
+
+  const insertPassiveNote = SqlSchema.void({
+    Request: PassiveNote,
+    execute: (note) => sql`
+      INSERT INTO passive_notes ${sql.insert(note)}
+      ON CONFLICT (discord_channel_id, request_id) DO NOTHING
+    `,
+  });
+
+  const findPendingPassiveNotes = SqlSchema.findAll({
+    Request: Schema.Struct({ discordChannelId: DiscordId, claimedBy: Schema.NullOr(DiscordId) }),
+    Result: PassiveNote,
+    execute: ({ discordChannelId, claimedBy }) => sql`
+      SELECT discord_channel_id, request_id, content FROM passive_notes
+      WHERE discord_channel_id = ${discordChannelId}
+        AND claimed_by IS ${claimedBy}
+        AND content IS NOT NULL
+      ORDER BY id
+    `,
+  });
+
+  const markPassiveNoteDelivered = SqlSchema.void({
+    Request: PassiveNoteKey,
+    execute: ({ discordChannelId, requestId }) => sql`
+      UPDATE passive_notes SET content = NULL
+      WHERE discord_channel_id = ${discordChannelId} AND request_id = ${requestId}
+        AND claimed_by IS NULL
     `,
   });
 
@@ -896,6 +932,63 @@ const makeGatewayDb = Effect.gen(function* () {
     toDbError("getUnfinishedTurn"),
   );
 
+  const enqueuePassiveNote = Effect.fn("GatewayDb.enqueuePassiveNote")(
+    insertPassiveNote,
+    toDbError("enqueuePassiveNote"),
+  );
+
+  const listPendingPassiveNotes = Effect.fn("GatewayDb.listPendingPassiveNotes")(
+    (discordChannelId: string) => findPendingPassiveNotes({ discordChannelId, claimedBy: null }),
+    toDbError("listPendingPassiveNotes"),
+  );
+
+  const settlePassiveNote = Effect.fn("GatewayDb.settlePassiveNote")(
+    (discordChannelId: string, requestId: string) =>
+      markPassiveNoteDelivered({ discordChannelId, requestId }),
+    toDbError("settlePassiveNote"),
+  );
+
+  const claimPendingPassiveNotes = Effect.fn("GatewayDb.claimPendingPassiveNotes")(
+    (discordChannelId: string, claimedBy: string) =>
+      sql.withTransaction(
+        Effect.gen(function* () {
+          const claim = { discordChannelId, claimedBy };
+          const existing = yield* findPendingPassiveNotes(claim);
+          if (existing.length > 0) {
+            return existing;
+          }
+          yield* sql`
+            UPDATE passive_notes SET claimed_by = ${claimedBy}
+            WHERE discord_channel_id = ${discordChannelId}
+              AND claimed_by IS NULL
+              AND content IS NOT NULL
+          `;
+          return yield* findPendingPassiveNotes(claim);
+        }),
+      ),
+    toDbError("claimPendingPassiveNotes"),
+  );
+
+  const settleClaimedPassiveNotes = Effect.fn("GatewayDb.settleClaimedPassiveNotes")(
+    (discordChannelId: string, claimedBy: string) =>
+      sql`
+        UPDATE passive_notes SET content = NULL, claimed_by = NULL
+        WHERE discord_channel_id = ${discordChannelId} AND claimed_by = ${claimedBy}
+          AND content IS NOT NULL
+      `.pipe(Effect.asVoid),
+    toDbError("settleClaimedPassiveNotes"),
+  );
+
+  const releaseClaimedPassiveNotes = Effect.fn("GatewayDb.releaseClaimedPassiveNotes")(
+    (discordChannelId: string, claimedBy: string) =>
+      sql`
+        UPDATE passive_notes SET claimed_by = NULL
+        WHERE discord_channel_id = ${discordChannelId} AND claimed_by = ${claimedBy}
+          AND content IS NOT NULL
+      `.pipe(Effect.asVoid),
+    toDbError("releaseClaimedPassiveNotes"),
+  );
+
   const findChannelBySession = Effect.fn("GatewayDb.findChannelBySession")(
     (sessionId: string) => findChannelSessionBySession(sessionId),
     toDbError("findChannelBySession"),
@@ -1127,6 +1220,12 @@ const makeGatewayDb = Effect.gen(function* () {
     hasDiscordTurn,
     listUnfinishedTurns,
     getUnfinishedTurn,
+    enqueuePassiveNote,
+    listPendingPassiveNotes,
+    settlePassiveNote,
+    claimPendingPassiveNotes,
+    settleClaimedPassiveNotes,
+    releaseClaimedPassiveNotes,
     findChannelBySession,
     listScheduledJobs,
     getScheduledJob,
@@ -1236,6 +1335,26 @@ export class GatewayDb extends Context.Service<
     readonly getUnfinishedTurn: (
       messageOrReplyId: string,
     ) => Effect.Effect<Option.Option<DiscordTurn>, DbError>;
+    readonly enqueuePassiveNote: (note: PassiveNote) => Effect.Effect<void, DbError>;
+    readonly listPendingPassiveNotes: (
+      discordChannelId: string,
+    ) => Effect.Effect<ReadonlyArray<PassiveNote>, DbError>;
+    readonly settlePassiveNote: (
+      discordChannelId: string,
+      requestId: string,
+    ) => Effect.Effect<void, DbError>;
+    readonly claimPendingPassiveNotes: (
+      discordChannelId: string,
+      claimedBy: string,
+    ) => Effect.Effect<ReadonlyArray<PassiveNote>, DbError>;
+    readonly settleClaimedPassiveNotes: (
+      discordChannelId: string,
+      claimedBy: string,
+    ) => Effect.Effect<void, DbError>;
+    readonly releaseClaimedPassiveNotes: (
+      discordChannelId: string,
+      claimedBy: string,
+    ) => Effect.Effect<void, DbError>;
     readonly findChannelBySession: (
       sessionId: string,
     ) => Effect.Effect<Option.Option<ChannelSession>, DbError>;

@@ -31,6 +31,10 @@ const MAX_SUBMISSION_IMAGES = 4;
 const MAX_SUBMISSION_IMAGE_BYTES = 8 * 1024 * 1024;
 const IMAGE_TTL_MS = 30 * 60 * 1000;
 const IMAGE_SWEEP_INTERVAL = "5 minutes";
+const MAX_CALL_ARGS_CHARS = 500;
+const MAX_CALL_RESULT_CHARS = 1000;
+const MAX_TURN_CONTEXT_CHARS = 8000;
+const TRUNCATION_MARKER = "\n[truncated]";
 const BEARER = /^Bearer\s+([0-9a-f]+)$/iu;
 const IMAGE_EXTENSIONS = new Map([
   ["image/png", "png"],
@@ -52,6 +56,7 @@ export interface CliTurnIdentity {
 export interface ActiveCliTurn extends CliTurnIdentity {
   readonly abortController: AbortController;
   readonly inFlight: Map<McpRequestId, AbortController>;
+  readonly toolContext: ReturnType<typeof makeToolContext>;
   sawUnsafeToolCall: boolean;
 }
 
@@ -59,6 +64,7 @@ export interface McpTurnHandle {
   readonly url: string;
   readonly env: { readonly BEANSIE_MCP_TOKEN: Redacted.Redacted<string> };
   readonly sawUnsafeToolCall: () => boolean;
+  readonly readToolContext: () => string;
   readonly revoke: Effect.Effect<void>;
 }
 
@@ -99,6 +105,101 @@ const toMcpContent = (block: TextContent | ImageContent): McpContent =>
   block.type === "text"
     ? { type: "text", text: block.text }
     : { type: "image", data: block.data, mimeType: block.mimeType };
+
+const truncateContext = (text: string, limit: number) =>
+  text.length <= limit ? text : text.slice(0, limit - TRUNCATION_MARKER.length) + TRUNCATION_MARKER;
+
+interface ToolContextCall {
+  readonly header: string;
+  readonly args: string;
+  readonly marker: "Error:" | "Result:";
+  readonly result: string;
+}
+
+const renderCall = ({ header, args, marker, result }: ToolContextCall, includeDetails: boolean) =>
+  includeDetails
+    ? `${header}
+Arguments: ${args}
+${marker} ${result}`
+    : `${header}
+${marker}`;
+
+const omittedDetails = (count: number) => `[details omitted for ${count} beansie tool calls]`;
+const omittedCalls = (count: number) => `[${count} more beansie tool calls omitted]`;
+
+const makeToolContext = () => {
+  const calls: Array<ToolContextCall> = [];
+
+  const start = (name: string, args: unknown) => {
+    const call: ToolContextCall = {
+      header: `[beansie MCP tool ${name}]`,
+      args: truncateContext(JSON.stringify(args) ?? "{}", MAX_CALL_ARGS_CHARS),
+      marker: "Error:",
+      result: "[cancelled before a result]",
+    };
+    const index = calls.push(call) - 1;
+    return ({ content, isError }: McpToolOutput) => {
+      const images = content.some((block) => block.type === "image") ? ["[image omitted]"] : [];
+      const result = [
+        ...images,
+        ...content.flatMap((block) => (block.type === "text" ? [block.text] : [])),
+      ].join("\n");
+      calls[index] = {
+        ...call,
+        marker: isError ? "Error:" : "Result:",
+        result: truncateContext(result, MAX_CALL_RESULT_CHARS),
+      };
+    };
+  };
+
+  const read = () => {
+    const rendered = calls.map((call) => ({
+      full: renderCall(call, true),
+      header: renderCall(call, false),
+    }));
+    const full = rendered.map((call) => call.full).join("\n\n");
+    if (full.length <= MAX_TURN_CONTEXT_CHARS) {
+      return full;
+    }
+
+    let remaining =
+      MAX_TURN_CONTEXT_CHARS -
+      omittedDetails(calls.length).length -
+      omittedCalls(calls.length).length -
+      2;
+    const kept = [];
+    for (const call of rendered) {
+      const size = call.header.length + 2;
+      if (size > remaining) {
+        break;
+      }
+      kept.push(call);
+      remaining -= size;
+    }
+
+    const detailLength = (call: (typeof rendered)[number]) => call.full.length - call.header.length;
+    const detailed = new Set<(typeof rendered)[number]>();
+    for (const call of kept.toSorted((left, right) => detailLength(left) - detailLength(right))) {
+      const size = detailLength(call);
+      if (size > remaining) {
+        break;
+      }
+      detailed.add(call);
+      remaining -= size;
+    }
+
+    const sections = kept.map((call) => (detailed.has(call) ? call.full : call.header));
+    if (detailed.size < kept.length) {
+      sections.push(omittedDetails(kept.length - detailed.size));
+    }
+    if (kept.length < calls.length) {
+      sections.push(omittedCalls(calls.length - kept.length));
+    }
+    return sections.join("\n\n");
+  };
+
+  return { start, read };
+};
 
 const makeImageBuffer = () => {
   const buckets = new Map<string, ImageBucket>();
@@ -217,6 +318,7 @@ const makeService = Effect.gen(function* () {
       submissionIds: [...identity.submissionIds],
       abortController: new AbortController(),
       inFlight: new Map(),
+      toolContext: makeToolContext(),
       sawUnsafeToolCall: false,
     };
     const revoke = Effect.sync(() => {
@@ -231,6 +333,7 @@ const makeService = Effect.gen(function* () {
       url,
       env: { BEANSIE_MCP_TOKEN: Redacted.make(token) },
       sawUnsafeToolCall: () => turn.sawUnsafeToolCall,
+      readToolContext: turn.toolContext.read,
       revoke,
     };
     return handle;
@@ -249,19 +352,13 @@ const makeService = Effect.gen(function* () {
       inputSchema: parameters,
     }));
 
-  const callTool = Effect.fnUntraced(function* (
+  const executeTool = Effect.fnUntraced(function* (
     turn: ActiveCliTurn,
-    name: string,
+    tool: HarnessTool,
     args: unknown,
     signal: AbortSignal,
   ) {
-    const tool = toolsByName.get(name);
-    if (tool === undefined) {
-      return errorOutput(`Unknown tool: ${name}`);
-    }
-    if (signal.aborted) {
-      return errorOutput(`${name} was cancelled.`);
-    }
+    const { name } = tool;
     if (tool.replay === "unsafe") {
       turn.sawUnsafeToolCall = true;
     }
@@ -283,6 +380,27 @@ const makeService = Effect.gen(function* () {
       yield* images.store(turn.submissionIds, produced);
     }
     return { content: output.map(toMcpContent), isError } satisfies McpToolOutput;
+  });
+
+  const callTool = Effect.fnUntraced(function* (
+    turn: ActiveCliTurn,
+    name: string,
+    args: unknown,
+    signal: AbortSignal,
+  ) {
+    const tool = toolsByName.get(name);
+    if (tool === undefined) {
+      return errorOutput(`Unknown tool: ${name}`);
+    }
+    if (signal.aborted) {
+      return errorOutput(`${name} was cancelled.`);
+    }
+    const record = turn.toolContext.start(name, args);
+    const output = yield* executeTool(turn, tool, args, signal);
+    if (!signal.aborted) {
+      record(output);
+    }
+    return output;
   });
 
   const serving = (address: string) => Deferred.succeed(endpoint, `${address}${MCP_PATH}`);

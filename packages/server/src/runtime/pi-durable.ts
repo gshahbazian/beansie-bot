@@ -107,6 +107,13 @@ export interface ForkSessionOptions extends AgentOptions {
   readonly modelId?: string | undefined;
 }
 
+type InputSubmission = Extract<SubmissionRecord, { readonly type: "input" }>;
+
+interface ResumedTurn {
+  readonly submission: InputSubmission;
+  readonly events: Stream.Stream<TurnEvent, PiDurableError>;
+}
+
 export interface TurnOptions {
   readonly requestId?: string;
 }
@@ -234,6 +241,11 @@ const liveTurn = (view: ConversationView, submissionId: SubmissionId) => {
 
 const isBusy = (view: ConversationView) =>
   Option.exists(decodeLiveTurn(view.docs[LiveDoc.definition.kind]), ({ run }) => run !== undefined);
+
+const passiveUserEntry = (content: UserInput, timestamp: number) => ({
+  kind: UserEntry.kind,
+  model: [{ role: "user" as const, content, timestamp }],
+});
 
 const liveStatus = (view: ConversationView): LiveStatus | null => {
   const live = decodeLiveTurn(view.docs[LiveDoc.definition.kind]);
@@ -875,18 +887,32 @@ const makePiDurable = Effect.fnUntraced(function* (
       traced("PiDurableService.startTurn", { "beansie.session_id": sessionId })(effect),
   );
 
+  const findTurnSubmission = Effect.fn("PiDurableService.findTurnSubmission")(function* (
+    sessionId: string,
+    requestId: string,
+  ) {
+    const conversation = yield* findConversation("findTurnSubmission", sessionId);
+    if (Option.isNone(conversation)) {
+      return Option.none<InputSubmission>();
+    }
+    const submission = yield* callHarness("findTurnSubmission", (context) =>
+      harness.commit((tx) => tx.submissionByRequest(conversation.value.id, requestId), context),
+    );
+    return Option.fromUndefinedOr(submission).pipe(
+      Option.filter((record): record is InputSubmission => record.type === "input"),
+    );
+  });
+
   const resumeTurn = Effect.fn("PiDurableService.resumeTurn")(function* (
     sessionId: string,
     requestId: string,
   ) {
-    const conversation = yield* requireConversation("resumeTurn", sessionId);
-    const submission = yield* callHarness("resumeTurn", (context) =>
-      harness.commit((tx) => tx.submissionByRequest(conversation.id, requestId), context),
-    );
-    if (submission === undefined) {
-      return Option.none<Stream.Stream<TurnEvent, PiDurableError>>();
+    const submission = yield* findTurnSubmission(sessionId, requestId);
+    if (Option.isNone(submission)) {
+      return Option.none<ResumedTurn>();
     }
-    return Option.some(yield* startTurn(sessionId, "", { requestId }));
+    const events = yield* startTurn(sessionId, "", { requestId });
+    return Option.some<ResumedTurn>({ submission: submission.value, events });
   });
 
   const hasActiveWork = async (conversation: Conversation, context: ChordContext) => {
@@ -911,10 +937,7 @@ const makePiDurable = Effect.fnUntraced(function* (
     function* (sessionId: string, input: UserInput, { requestId }: PassiveOptions) {
       const conversation = yield* requireConversation("appendPassiveUserMessage", sessionId);
       const timestamp = yield* Clock.currentTimeMillis;
-      const entry = {
-        kind: UserEntry.kind,
-        model: [{ role: "user" as const, content: input, timestamp }],
-      };
+      const entry = passiveUserEntry(input, timestamp);
       const admitted = yield* callHarness("appendPassiveUserMessage", (context) =>
         conversation.commit(async (tx) => {
           const existing = await tx.submissionByRequest(conversation.id, requestId);
@@ -1047,6 +1070,7 @@ const makePiDurable = Effect.fnUntraced(function* (
     forkSession,
     setModel,
     startTurn,
+    findTurnSubmission,
     resumeTurn,
     appendPassiveUserMessage,
     findPassiveSubmission,
@@ -1108,14 +1132,14 @@ export class PiDurableService extends Context.Service<
       input: UserInput,
       options?: TurnOptions,
     ) => Effect.Effect<Stream.Stream<TurnEvent, PiDurableError>, PiDurableError, Scope.Scope>;
+    readonly findTurnSubmission: (
+      sessionId: string,
+      requestId: string,
+    ) => Effect.Effect<Option.Option<InputSubmission>, PiDurableError>;
     readonly resumeTurn: (
       sessionId: string,
       requestId: string,
-    ) => Effect.Effect<
-      Option.Option<Stream.Stream<TurnEvent, PiDurableError>>,
-      PiDurableError,
-      Scope.Scope
-    >;
+    ) => Effect.Effect<Option.Option<ResumedTurn>, PiDurableError, Scope.Scope>;
     readonly appendPassiveUserMessage: (
       sessionId: string,
       input: UserInput,

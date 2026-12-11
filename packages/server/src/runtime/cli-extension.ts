@@ -6,14 +6,19 @@ import {
   hook,
   LiveDoc,
 } from "@earendil-works/pi-durable";
-import { Effect, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
 import type { Message } from "@earendil-works/pi-ai";
 
+import { errorForLog } from "../logging.ts";
 import { BeansieMcpService } from "../mcp/service.ts";
 import { getPrompt, renderPrompt } from "../prompts.ts";
+import { GatewayDb } from "../storage/gateway-db.ts";
 import {
   authorizeCliRequest,
   CliRequest,
+  formatCliToolContext,
+  hasCliToolContext,
+  includeCliToolContext,
   isCliModel,
   renderHistory,
 } from "./cli-providers/shared.ts";
@@ -26,7 +31,10 @@ const SUMMARY_INSTRUCTIONS = getPrompt("compaction/instructions");
 const MAX_TOOL_RESULT_CHARS = 2000;
 
 const summaryPrompt = (messages: ReadonlyArray<Message>, instructions: string | undefined) => {
-  const sections = [renderHistory(messages, MAX_TOOL_RESULT_CHARS), SUMMARY_INSTRUCTIONS];
+  const sections = [
+    renderHistory(messages.map(includeCliToolContext), MAX_TOOL_RESULT_CHARS),
+    SUMMARY_INSTRUCTIONS,
+  ];
   if (instructions !== undefined) {
     sections.push(renderPrompt("compaction/focus", { instructions }));
   }
@@ -41,10 +49,28 @@ const lastAnsweredByCli = (messages: ReadonlyArray<Message>) => {
 export const cliExtension = Effect.gen(function* () {
   const router = yield* BackendRouter;
   const mcp = yield* BeansieMcpService;
+  const db = yield* GatewayDb;
   const runPromise = Effect.runPromiseWith(yield* Effect.context());
   const cliConversations = new Set<string>();
 
+  const preserveToolContext = Effect.fnUntraced(
+    function* (conversationId: string, requestId: string, text: string) {
+      const channel = yield* db.findChannelBySession(conversationId);
+      if (Option.isSome(channel)) {
+        yield* db.enqueuePassiveNote({
+          discordChannelId: channel.value.discordChannelId,
+          requestId,
+          content: formatCliToolContext(text),
+        });
+      }
+    },
+    Effect.catch((error) =>
+      Effect.logWarning("Could not save tool results from the failed CLI turn", errorForLog(error)),
+    ),
+  );
+
   const authorizeTurn = hook(GenerationTask, {
+    beforeRequest: ({ messages }) => ({ messages: messages.map(includeCliToolContext) }),
     beforeProviderRequest: async ({ payload }, api, context) => {
       if (!Schema.is(CliRequest)(payload)) {
         return undefined;
@@ -59,10 +85,13 @@ export const cliExtension = Effect.gen(function* () {
         conversationId: String(api.conversationId),
         submissionIds: live.run.inputs.map(String),
       };
+      const requestId = `cli-tool-context:${turn.conversationId}:${live.run.taskId}:${live.generation?.attempt ?? 1}`;
       const grant = {
         cwd: agent.cwd ?? payload.cwd,
         turn,
         registerMcpTurn: mcp.registerTurn(turn),
+        preserveToolContext: (text: string) =>
+          preserveToolContext(turn.conversationId, requestId, text),
       };
       return { payload: authorizeCliRequest(payload, grant) };
     },
@@ -81,7 +110,8 @@ export const cliExtension = Effect.gen(function* () {
       if (
         currentIsNative &&
         !cliConversations.has(conversationKey) &&
-        !lastAnsweredByCli(messages)
+        !lastAnsweredByCli(messages) &&
+        !messages.some(hasCliToolContext)
       ) {
         return undefined;
       }

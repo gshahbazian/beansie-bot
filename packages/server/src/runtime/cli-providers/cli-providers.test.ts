@@ -201,6 +201,7 @@ const authorizeWithMcp = (acquired: Array<string>) =>
         url: MCP_URL,
         env: { BEANSIE_MCP_TOKEN: Redacted.make(MCP_TOKEN) },
         sawUnsafeToolCall: () => false,
+        readToolContext: () => "",
         revoke: Effect.void,
       };
     }),

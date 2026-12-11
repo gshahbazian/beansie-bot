@@ -77,7 +77,10 @@ const setup = Effect.fnUntraced(function* (cliEnv?: Record<string, string>) {
     "dataDir: ./data\nmodels:\n  default: faux/small\n",
   );
 
-  const faux = fauxProvider({ provider: "faux", models: [{ id: "small" }, { id: "large" }] });
+  const faux = fauxProvider({
+    provider: "faux",
+    models: [{ id: "small" }, { id: "large", contextWindow: 40_000 }],
+  });
   const cli = fauxProvider({
     api: "cli",
     provider: "cli-faux",
@@ -326,7 +329,7 @@ describe("PiDurableService", () => {
     await runScoped(Effect.scoped(program));
   });
 
-  it("compacts CLI sessions with a native model instead of the CLI", async () => {
+  it("compacts CLI sessions with a native model and preserves tool logs across model switches", async () => {
     const program = Effect.gen(function* () {
       const { faux, cli, layer } = yield* setup();
       const long = "word ".repeat(16_000);
@@ -350,6 +353,43 @@ describe("PiDurableService", () => {
 
         expect(answer.text).toContain("the summary");
         expect(cli.getPendingResponseCount()).toBe(0);
+      }).pipe(Effect.provide(layer));
+
+      const toolResult = 'Result: {"threadId":"mixed-thread"}';
+      const sawTool = {
+        ...fauxAssistantMessage("CLI reply"),
+        beansieToolContext: ["[beansie MCP tool t3_start]", toolResult].join("\n"),
+      };
+      cli.setResponses([sawTool]);
+      faux.setResponses([fauxAssistantMessage("Native reply"), fauxAssistantMessage("Kept reply")]);
+
+      const mixed = yield* Effect.gen(function* () {
+        const service = yield* PiDurableService;
+        const sessionId = yield* service.createSession({
+          sessionModelOverride: "cli-faux/default",
+        });
+        yield* ask(sessionId, "Start a thread");
+        yield* service.setModel(sessionId, "faux/small");
+        yield* ask(sessionId, long);
+        yield* ask(sessionId, long);
+        yield* service.setModel(sessionId, "faux/large");
+        return sessionId;
+      }).pipe(Effect.provide(layer));
+
+      let summaryInput = "";
+      faux.setResponses([
+        ({ messages }) => {
+          summaryInput = messages.flatMap(messageText).join("\n");
+          return fauxAssistantMessage("Summary includes mixed-thread");
+        },
+        echoTranscript,
+      ]);
+      yield* Effect.gen(function* () {
+        const answer = yield* ask(mixed, "Which thread?");
+        expect(summaryInput).toContain("<beansie_tool_log>");
+        expect(summaryInput).toContain(toolResult);
+        expect(summaryInput).toContain("Native reply");
+        expect(answer.text).toContain("Summary includes mixed-thread");
       }).pipe(Effect.provide(layer));
     });
 

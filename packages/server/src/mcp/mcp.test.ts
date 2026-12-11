@@ -6,6 +6,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import {
   Effect,
   Exit,
+  Fiber,
   FiberSet,
   FileSystem,
   Layer,
@@ -27,6 +28,7 @@ import {
   handle,
   recoverTurns,
   runScoped,
+  runVisibleCommand,
   setupDiscord,
   waitUntil,
 } from "../discord/testing.ts";
@@ -66,7 +68,7 @@ import { dirname, join } from "node:path";
 
 const dir = dirname(process.argv[1]);
 const args = process.argv.slice(2);
-readFileSync(0, "utf8");
+writeFileSync(join(dir, "prompt"), readFileSync(0, "utf8"));
 appendFileSync(join(dir, "runs"), "x");
 const plan = JSON.parse(readFileSync(join(dir, "plan.json"), "utf8"));
 const { url, headers } = JSON.parse(args[args.indexOf("--mcp-config") + 1]).mcpServers.beansie;
@@ -146,6 +148,7 @@ const openTurn = Effect.fnUntraced(function* () {
     connect,
     close: Scope.close(scope, Exit.void),
     sawUnsafeToolCall: registered.sawUnsafeToolCall,
+    readToolContext: registered.readToolContext,
   };
 });
 
@@ -159,6 +162,9 @@ const fakeBrowse = (events: Array<string>) =>
       }
       if (tool === "large") {
         return Effect.succeed([{ type: "image", data: LARGE_IMAGE, mimeType: "image/png" }]);
+      }
+      if (tool === "oversized") {
+        return Effect.succeed([{ type: "text", text: "z".repeat(12_000) }]);
       }
       return Effect.sync(() => events.push(`start ${tool}`)).pipe(
         Effect.andThen(Effect.never),
@@ -203,6 +209,7 @@ const setupCli = Effect.fnUntraced(function* (
   const plan = ({ exitCode = 0, ...rest }: Plan) =>
     fs.writeFileString(`${dir}/plan.json`, JSON.stringify({ ...rest, exitCode }));
   const results = fs.readFileString(`${dir}/results.json`).pipe(Effect.flatMap(decodeResults));
+  const prompt = fs.readFileString(`${dir}/prompt`);
   const runs = fs.readFileString(`${dir}/runs`).pipe(Effect.orElseSucceed(() => ""));
   const statuses = fs.readFileString(`${dir}/statuses`).pipe(Effect.orElseSucceed(() => ""));
 
@@ -222,7 +229,7 @@ const setupCli = Effect.fnUntraced(function* (
     return setup.discord.replyTo(message);
   });
 
-  return { ...setup, plan, results, runs, statuses, bindCli, ask };
+  return { ...setup, plan, results, prompt, runs, statuses, bindCli, ask };
 });
 
 describe("BeansieMcpService", () => {
@@ -295,6 +302,7 @@ describe("BeansieMcpService", () => {
         yield* stopped.close;
         yield* waitUntil(isCancelled("stop"));
         expect(yield* Effect.promise(() => pending)).toMatchObject({ isError: true });
+        expect(stopped.readToolContext()).toContain("Error: [cancelled before a result]");
 
         const notified = yield* openTurn();
         const notifiedClient = yield* notified.connect;
@@ -332,7 +340,7 @@ describe("BeansieMcpService", () => {
         yield* Effect.all([notified.close, disconnected.close]);
 
         const general = cli.discord.addChannel("general");
-        const sessionId = yield* cli.bindCli(general);
+        yield* cli.bindCli(general);
         yield* cli.plan({
           calls: [
             { name: "note_short_term", arguments: { note: "Buy oat milk" } },
@@ -350,15 +358,23 @@ describe("BeansieMcpService", () => {
         const memory = yield* Effect.flatMap(MemoryStore, (store) => store.snapshot);
         expect(memory.prompt["short-term.md"]).toContain("Buy oat milk");
 
-        const pi = yield* PiDurableService;
-        yield* cli.plan({ calls: [], reply: "", hang: true });
-        yield* Stream.unwrap(pi.startTurn(sessionId, "hang")).pipe(
-          Stream.runDrain,
-          Effect.ignore,
-          Effect.forkScoped,
-        );
+        yield* cli.plan({
+          calls: [{ name: "note_short_term", arguments: { note: "Call the vet" } }],
+          reply: "",
+          hang: true,
+        });
+        const running = cli.discord.post(general, "remember to call the vet");
+        const stoppedTurn = yield* Effect.forkChild(handle(running));
         yield* waitFor(cli.statuses, (text) => text.includes("200"));
-        yield* pi.abortTurn(sessionId);
+        expect((yield* runVisibleCommand(general, "stop")).reply).toBe("Stopped.");
+
+        yield* cli.plan({ calls: [], reply: "I saved it." });
+        expect((yield* cli.ask(general, "did you save it?"))?.content).toBe("I saved it.");
+        const nextPrompt = yield* cli.prompt;
+        expect(nextPrompt).toMatch(
+          /<latest_user_message>\s*<beansie_tool_log>\s*\[beansie MCP tool note_short_term\]\s*Arguments: \{"note":"Call the vet"\}\s*Result: Saved to short-term memory\.\s*<\/beansie_tool_log>\s*did you save it\?/u,
+        );
+        yield* Fiber.join(stoppedTurn);
         yield* waitFor(cli.statuses, (text) => text.includes("401"));
       }).pipe(Effect.provide(cli.layer));
     });
@@ -368,7 +384,7 @@ describe("BeansieMcpService", () => {
 
   it("scopes schedule_job, note_short_term, and t3_* to the CLI turn's channel like the native tools", async () => {
     const program = Effect.gen(function* () {
-      const cli = yield* setupCli();
+      const cli = yield* setupCli(fakeBrowse([]));
       const general = cli.discord.addChannel("general");
       const thread = cli.discord.addThread(general, { name: "planning" });
       const secret = cli.discord.addThread(general, { isPrivate: true });
@@ -396,9 +412,14 @@ describe("BeansieMcpService", () => {
           message.role === "toolResult" ? [message] : [],
         );
 
-        yield* cli.bindCli(thread);
+        const sessionId = yield* cli.bindCli(thread);
+        const browseCalls = Array.from({ length: 8 }, () => ({
+          name: "browse_call",
+          arguments: { tool: "oversized", arguments: { query: "a".repeat(2000) } },
+        }));
         yield* cli.plan({
           calls: [
+            ...browseCalls,
             {
               name: "schedule_job",
               arguments: {
@@ -415,7 +436,7 @@ describe("BeansieMcpService", () => {
           reply: "Scheduled.",
         });
         expect((yield* cli.ask(thread, "schedule weekly planning"))?.content).toBe("Scheduled.");
-        const [scheduled, noted, projects] = yield* cli.results;
+        const [scheduled, noted, projects] = (yield* cli.results).slice(browseCalls.length);
         expect(scheduled?.isError).toBe(false);
         expect(textOf(scheduled ?? { content: [] })).toContain(`"channelId": "${general.id}"`);
         expect(noted).toMatchObject({ isError: false });
@@ -423,6 +444,52 @@ describe("BeansieMcpService", () => {
         expect(nativeT3).toMatchObject([
           { toolName: "t3_projects", isError: true, content: projects?.content },
         ]);
+
+        yield* cli.plan({ calls: [], reply: "The schedule is active." });
+        expect((yield* cli.ask(thread, "what did you schedule?"))?.content).toBe(
+          "The schedule is active.",
+        );
+        const replayedPrompt = yield* cli.prompt;
+        const toolLog =
+          /<beansie_tool_log>\n([^]*?)\n<\/beansie_tool_log>/u.exec(replayedPrompt)?.[1] ?? "";
+        expect(toolLog.length).toBeLessThanOrEqual(8000);
+        const detailsOmitted =
+          browseCalls.length + 3 - (toolLog.match(/^Arguments:/gmu)?.length ?? 0);
+        expect(toolLog).toContain(`[details omitted for ${detailsOmitted} beansie tool calls]`);
+        expect(toolLog).not.toContain("more beansie tool calls omitted");
+        expect(toolLog).toContain("[truncated]");
+        expect(toolLog).not.toContain("a".repeat(500));
+        expect(toolLog).not.toContain("z".repeat(1000));
+        expect(toolLog.match(/\[beansie MCP tool \w+\]/gu)).toEqual([
+          ...browseCalls.map(() => "[beansie MCP tool browse_call]"),
+          "[beansie MCP tool schedule_job]",
+          "[beansie MCP tool note_short_term]",
+          "[beansie MCP tool t3_projects]",
+        ]);
+        const scheduleResult = textOf(scheduled ?? { content: [] });
+        expect(replayedPrompt).toContain(`Result: ${scheduleResult}`);
+        expect(replayedPrompt).toContain('Arguments: {"note":"Weekly planning on Mondays"}');
+        expect(replayedPrompt).toContain(`Error: ${T3_NOT_CONFIGURED}`);
+
+        const pi = yield* PiDurableService;
+        const session = Option.getOrThrow(yield* pi.getSession(sessionId));
+        const fork = yield* pi.forkSession(sessionId, session.messages.at(-1)?.entryId ?? "", {
+          modelId: "faux/small",
+        });
+        cli.faux.setResponses([
+          ({ messages }) => {
+            const seesSchedule = messages.some(
+              (message) =>
+                message.role === "assistant" &&
+                message.content.some(
+                  (block) => block.type === "text" && block.text.includes(scheduleResult),
+                ),
+            );
+            return fauxAssistantMessage(seesSchedule ? "I see the schedule." : "Which schedule?");
+          },
+        ]);
+        const forkReply = yield* pi.sendMessage(fork, "which schedule?").pipe(Stream.runCollect);
+        expect(forkReply.at(-1)).toMatchObject({ text: "I see the schedule." });
 
         yield* cli.bindCli(secret);
         yield* cli.plan({
@@ -483,6 +550,9 @@ describe("BeansieMcpService", () => {
         expect(reply?.content).toBe("Here is the page.");
         expect(reply?.files).toHaveLength(4);
         expect(reply?.files[0]).toBeInstanceOf(Uint8Array);
+        const replayedPrompt = yield* cli.prompt;
+        expect(replayedPrompt).toContain("[image omitted]");
+        expect(replayedPrompt).not.toContain(SCREENSHOT.toString("base64").slice(0, 100));
 
         yield* cli.plan({ calls: [screenshot], reply: "Again." });
         const replay = () => pi.startTurn(sessionId, "again", { requestId: "settled" });

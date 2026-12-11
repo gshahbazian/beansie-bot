@@ -11,9 +11,14 @@ import {
   toDefaultCliModel,
   withSystemBlock,
 } from "./shared.ts";
-import type { CliAdapter, CliProviderOptions, CliRequest } from "./shared.ts";
+import type { McpTurnHandle } from "../../mcp/service.ts";
+import type { AuthorizedCliRequest, CliAdapter, CliProviderOptions } from "./shared.ts";
 
 const PROVIDER_ID = "cli-codex";
+const MCP_TOOL_TIMEOUT_SECONDS = 310;
+
+const mcpServerConfig = (url: string) =>
+  `mcp_servers.beansie={url=${JSON.stringify(url)},bearer_token_env_var="BEANSIE_MCP_TOKEN",tool_timeout_sec=${MCP_TOOL_TIMEOUT_SECONDS}}`;
 
 const NON_TOOL_ITEMS: ReadonlySet<string> = new Set(["todo_list", "error"]);
 
@@ -118,7 +123,7 @@ const toEvents = (line: typeof CodexLine.Type): ReadonlyArray<CliEvent> => {
 const parseLine = (text: string) =>
   Option.match(decodeLine(text), { onNone: () => [], onSome: toEvents });
 
-const invocation = (request: CliRequest) => {
+const invocation = (request: AuthorizedCliRequest, mcp: McpTurnHandle | undefined) => {
   const args = [
     "exec",
     "--json",
@@ -131,12 +136,16 @@ const invocation = (request: CliRequest) => {
   if (request.effort !== undefined) {
     args.push("-c", `model_reasoning_effort=${request.effort}`);
   }
-  if (request.toolsEnabled) {
-    args.push("--dangerously-bypass-approvals-and-sandbox");
-  } else {
+  if (!request.toolsEnabled) {
     args.push("-s", "read-only");
+    return { args: [...args, "-"], stdin: withSystemBlock(request) };
   }
-  return { args: [...args, "-"], stdin: withSystemBlock(request) };
+  args.push("--dangerously-bypass-approvals-and-sandbox");
+  if (mcp === undefined) {
+    return { args: [...args, "-"], stdin: withSystemBlock(request) };
+  }
+  args.push("-c", mcpServerConfig(mcp.url));
+  return { args: [...args, "-"], stdin: withSystemBlock(request), env: { ...mcp.env } };
 };
 
 const adapter: CliAdapter = {
@@ -146,6 +155,7 @@ const adapter: CliAdapter = {
     toDefaultCliModel(PROVIDER_ID, getBuiltinModel("openai-codex", "gpt-6.2-sol")),
     ...getBuiltinModels("openai-codex").map((model) => toCliModel(PROVIDER_ID, model)),
   ],
+  supportsMcp: true,
   invocation,
   parseLine,
 };

@@ -1,11 +1,11 @@
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { defineExtension } from "@earendil-works/pi-durable";
 import { Effect, Option, Result, Schema } from "effect";
-import type { Context as ChordContext } from "@earendil-works/chord/context";
-import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 
 import { getPrompt } from "../prompts.ts";
+import { toolRunner, textResult, toPiTool } from "../runtime/harness-tool.ts";
 import { GatewayDb, ScheduleKind, ThreadMode } from "../storage/gateway-db.ts";
 import { owningChannelId, SchedulerService, toJobView } from "./scheduler.ts";
+import type { HarnessTool } from "../runtime/harness-tool.ts";
 
 const ACTIONS = ["list", "add", "pause", "resume", "delete", "run"] as const;
 
@@ -52,11 +52,6 @@ const parameters = {
   additionalProperties: false,
 } as const;
 
-const textResult = (text: string, isError = false): ToolExecutionResult => ({
-  output: [{ type: "text", text }],
-  isError,
-});
-
 const toMessage = Effect.mapError(({ message }: { readonly message: string }) => message);
 
 const requireId = (args: ScheduleJobArgs) =>
@@ -64,10 +59,10 @@ const requireId = (args: ScheduleJobArgs) =>
     ? Effect.fail(`id is required for ${args.action}.`)
     : Effect.succeed(args.id);
 
-export const schedulerExtension = Effect.gen(function* () {
+export const schedulerTools = Effect.gen(function* () {
   const db = yield* GatewayDb;
   const scheduler = yield* SchedulerService;
-  const runPromise = Effect.runPromiseWith(yield* Effect.context());
+  const runTool = yield* toolRunner;
 
   const resolveOwner = Effect.fnUntraced(function* (sessionId: string) {
     const binding = yield* db.findChannelBySession(sessionId).pipe(toMessage);
@@ -133,26 +128,28 @@ export const schedulerExtension = Effect.gen(function* () {
     }
   });
 
-  const scheduleJob = defineTool({
+  const scheduleJob: HarnessTool = {
     name: "schedule_job",
     description: getPrompt("tools/schedule-job"),
     parameters,
     replay: "unsafe",
-    execute: (args, api, context: ChordContext) =>
-      runPromise(
+    run: (args, context) =>
+      runTool(
         Effect.gen(function* () {
           const decoded = yield* decodeArgs(args).pipe(
             Effect.mapError(() => `Expected { action: ${ACTIONS.join(" | ")}, ... }.`),
           );
-          const channelId = yield* resolveOwner(String(api.conversationId));
-          return yield* perform(channelId, decoded);
-        }).pipe(
-          Effect.map((value) => textResult(JSON.stringify(value, null, 2))),
-          Effect.catch((error) => Effect.succeed(textResult(error, true))),
-        ),
-        { signal: context.abortSignal },
+          const channelId = yield* resolveOwner(context.conversationId);
+          const value = yield* perform(channelId, decoded);
+          return textResult(JSON.stringify(value, null, 2));
+        }),
+        context,
       ),
-  });
+  };
 
-  return defineExtension({ name: "scheduler", tools: [scheduleJob] });
+  return [scheduleJob];
 });
+
+export const schedulerExtension = Effect.map(schedulerTools, (tools) =>
+  defineExtension({ name: "scheduler", tools: tools.map(toPiTool) }),
+);

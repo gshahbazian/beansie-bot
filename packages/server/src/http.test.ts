@@ -5,6 +5,7 @@ import { ConfigProvider, Context, Effect, Fiber, FileSystem, Layer, Option, Sche
 import { HttpRouter } from "effect/http";
 import { describe, expect, it } from "vitest";
 
+import { BeansieMcpService } from "./mcp/service.ts";
 import { BrowseService } from "./browse/client.ts";
 import { AppConfig, ConfigError } from "./config.ts";
 import { DiscordService } from "./discord/client.ts";
@@ -133,7 +134,7 @@ const setupHttp = Effect.fnUntraced(function* () {
       observeSession: (sessionId: string) =>
         pi.observeSession(sessionId).pipe(Effect.tap(() => trackWatch)),
     })),
-  ).pipe(Layer.provide(PiDurableService.layer));
+  ).pipe(Layer.provide(PiDurableService.layer), Layer.provide(BeansieMcpService.layerDisabled));
 
   const services = yield* Layer.build(
     Layer.mergeAll(DreamService.layer, FakeDiscordService).pipe(

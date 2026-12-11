@@ -1,7 +1,7 @@
 import { createModels, normalizeContext } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai/providers/faux";
 import { NodeServices } from "@effect/platform-node";
-import { Effect, FiberSet, FileSystem, Schedule, Schema } from "effect";
+import { Effect, FiberSet, FileSystem, Redacted, Schedule, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 import type { AssistantMessageEvent, Provider, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { ChildProcessSpawner } from "effect/process";
@@ -10,7 +10,7 @@ import { agyCliProvider } from "./agy.ts";
 import { claudeCliProvider } from "./claude.ts";
 import { codexCliProvider } from "./codex.ts";
 import { authorizeCliRequest, CliRequest } from "./shared.ts";
-import type { CliProviderOptions } from "./shared.ts";
+import type { CliProviderOptions, CliTurnGrant } from "./shared.ts";
 
 const mockCli = (exitCode: number) => `#!/usr/bin/env node
 import { spawn } from "node:child_process";
@@ -175,13 +175,36 @@ const withMockCli = <A, E>(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-const authorize = (payload: unknown) => {
+const authorizeWith = (grant: Partial<CliTurnGrant>) => (payload: unknown) => {
   if (!Schema.is(CliRequest)(payload)) {
     throw new Error("Expected a CLI request");
   }
   const turn = { conversationId: "1", submissionIds: ["2"] };
-  return authorizeCliRequest(payload, { cwd: payload.cwd, turn });
+  return authorizeCliRequest(payload, { cwd: payload.cwd, turn, ...grant });
 };
+
+const authorize = authorizeWith({});
+
+const MCP_URL = "http://127.0.0.1:4242/mcp";
+const MCP_TOKEN = "f".repeat(64);
+
+const toolContext = normalizeContext({
+  ...forkedContext,
+  tools: [{ name: "note", description: "Take a note", parameters: { type: "object" } }],
+});
+
+const authorizeWithMcp = (acquired: Array<string>) =>
+  authorizeWith({
+    registerMcpTurn: Effect.sync(() => {
+      acquired.push(MCP_URL);
+      return {
+        url: MCP_URL,
+        env: { BEANSIE_MCP_TOKEN: Redacted.make(MCP_TOKEN) },
+        sawUnsafeToolCall: () => false,
+        revoke: Effect.void,
+      };
+    }),
+  });
 
 const startStream = (
   provider: Provider,
@@ -258,6 +281,73 @@ describe("CLI providers", () => {
       }),
     );
   });
+
+  it.each([
+    [
+      "claude",
+      claudeCliProvider,
+      "--mcp-config",
+      JSON.stringify({
+        mcpServers: {
+          beansie: {
+            type: "http",
+            url: MCP_URL,
+            headers: { Authorization: "Bearer $" + "{BEANSIE_MCP_TOKEN}" },
+          },
+        },
+      }),
+    ],
+    [
+      "codex",
+      codexCliProvider,
+      "-c",
+      `mcp_servers.beansie={url="${MCP_URL}",bearer_token_env_var="BEANSIE_MCP_TOKEN",tool_timeout_sec=310}`,
+    ],
+    ["agy", agyCliProvider, undefined, undefined],
+  ])(
+    "injects the beansie MCP server only into tool-enabled %s turns via env",
+    async (_name, createCli, flag, config) => {
+      await withMockCli(
+        createCli,
+        [],
+        ({ provider, readCall }) =>
+          Effect.gen(function* () {
+            const acquired: Array<string> = [];
+            const onPayload = authorizeWithMcp(acquired);
+            const run = (context: typeof forkedContext) =>
+              Effect.promise(() => startStream(provider, context, { onPayload }).result());
+
+            yield* run(toolContext);
+            const call = yield* readCall;
+            if (flag === undefined) {
+              expect(acquired).toEqual([]);
+              expect(call.env).not.toHaveProperty("BEANSIE_MCP_TOKEN");
+              return;
+            }
+            expect(call.args.slice(call.args.indexOf(flag), call.args.indexOf(flag) + 2)).toEqual([
+              flag,
+              config,
+            ]);
+            expect(call.args.join(" ")).not.toContain(MCP_TOKEN);
+            expect(call.env).toMatchObject({ BEANSIE_MCP_TOKEN: MCP_TOKEN });
+            expect(call.env).toHaveProperty("PATH");
+            if (flag === "--mcp-config") {
+              expect(call.args.indexOf(flag)).toBeLessThan(
+                call.args.indexOf("--dangerously-skip-permissions"),
+              );
+              expect(call.env).toMatchObject({ MCP_TOOL_TIMEOUT: "310000" });
+            }
+
+            yield* run(forkedContext);
+            const readOnly = yield* readCall;
+            expect(readOnly.args).not.toContain(flag);
+            expect(readOnly.env).not.toHaveProperty("BEANSIE_MCP_TOKEN");
+            expect(acquired).toEqual([MCP_URL]);
+          }),
+        1,
+      );
+    },
+  );
 
   it("kills descendants that ignore SIGTERM and outlive the CLI on abort", async () => {
     await withMockCli(claudeCliProvider, [], ({ provider, readCall }) =>

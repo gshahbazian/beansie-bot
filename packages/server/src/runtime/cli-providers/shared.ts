@@ -24,9 +24,11 @@ import type {
   ToolCall,
   TranscriptContext,
 } from "@earendil-works/pi-ai";
+import type { Scope, Redacted } from "effect";
 import type { ChildProcessSpawner } from "effect/process";
 
 import { outcomeOf, traced } from "../../telemetry.ts";
+import type { BeansieMcpError, McpTurnHandle } from "../../mcp/service.ts";
 import type { CliToolStatus } from "./status.ts";
 
 const CLI_API = "cli";
@@ -53,9 +55,10 @@ export type CliRequest = typeof CliRequest.Type;
 export interface CliTurnGrant {
   readonly cwd: string;
   readonly turn: Pick<CliToolStatus, "conversationId" | "submissionIds">;
+  readonly registerMcpTurn?: Effect.Effect<McpTurnHandle | undefined, BeansieMcpError, Scope.Scope>;
 }
 
-type AuthorizedCliRequest = CliRequest & CliTurnGrant;
+export type AuthorizedCliRequest = CliRequest & CliTurnGrant;
 
 const authorizedRequests = new WeakMap<object, AuthorizedCliRequest>();
 
@@ -80,6 +83,7 @@ export const OptionalCount = Schema.optional(Schema.NullOr(Schema.Number));
 export interface CliInvocation {
   readonly args: ReadonlyArray<string>;
   readonly stdin: string;
+  readonly env?: Readonly<Record<string, string | Redacted.Redacted<string>>>;
 }
 
 export interface CliUsage {
@@ -110,7 +114,11 @@ export interface CliAdapter {
   readonly id: string;
   readonly name: string;
   readonly models: ReadonlyArray<Model<Api>>;
-  readonly invocation: (request: CliRequest) => CliInvocation;
+  readonly supportsMcp?: true;
+  readonly invocation: (
+    request: AuthorizedCliRequest,
+    mcp: McpTurnHandle | undefined,
+  ) => CliInvocation;
   readonly parseLine: (line: string) => ReadonlyArray<CliEvent>;
 }
 
@@ -294,6 +302,7 @@ class MessageWriter {
   readonly #cliName: string;
   #outcome: CliOutcome | undefined;
   #sawToolUse = false;
+  #mcp: McpTurnHandle | undefined;
 
   constructor(
     stream: AssistantMessageEventStream,
@@ -327,6 +336,10 @@ class MessageWriter {
     stream.push({ type: "start", partial: this.#message });
   }
 
+  watchMcp(mcp: McpTurnHandle) {
+    this.#mcp = mcp;
+  }
+
   write(event: CliEvent) {
     CliEvent.$match(event, {
       TextDelta: ({ text }) => this.#appendText(text),
@@ -356,7 +369,8 @@ class MessageWriter {
 
     const finished = CliEvent.$is("Finished")(this.#outcome) ? this.#outcome : undefined;
     const failure = this.#findFailure(exit);
-    if (failure !== undefined && !this.#sawToolUse) {
+    const ranTools = this.#sawToolUse || this.#mcp?.sawUnsafeToolCall() === true;
+    if (failure !== undefined && !ranTools) {
       this.#fail("error", [failure.message, failure.stderr].filter(Boolean).join(": "));
       return;
     }
@@ -479,18 +493,44 @@ class MessageWriter {
   }
 }
 
+const acquireMcp = (adapter: CliAdapter, request: AuthorizedCliRequest) => {
+  const canUseMcp = adapter.supportsMcp === true && request.toolsEnabled;
+  if (!canUseMcp || request.registerMcpTurn === undefined) {
+    return Effect.succeed(undefined);
+  }
+  return request.registerMcpTurn.pipe(
+    Effect.mapError(
+      ({ message }) =>
+        new CliProcessError({
+          message: `${adapter.name} could not reach beansie tools`,
+          stderr: message,
+        }),
+    ),
+  );
+};
+
 const runCli = Effect.fnUntraced(function* (
   adapter: CliAdapter,
   binary: string,
   request: AuthorizedCliRequest,
+  onMcp: (mcp: McpTurnHandle) => void,
   onEvent: (event: CliEvent) => void,
 ) {
-  const { args, stdin } = adapter.invocation(request);
+  const mcp = yield* acquireMcp(adapter, request);
+  if (mcp !== undefined) {
+    onMcp(mcp);
+  }
+  const { args, stdin, env = {} } = adapter.invocation(request, mcp);
   const child = yield* ChildProcess.make(binary, args, {
     cwd: request.cwd,
     stdin: Stream.make(new TextEncoder().encode(stdin)),
+    env,
+    extendEnv: true,
     forceKillAfter: KILL_GRACE,
   });
+  if (mcp !== undefined) {
+    yield* Effect.addFinalizer(() => mcp.revoke);
+  }
 
   let stderr = "";
   const stderrFiber = yield* child.stderr.pipe(
@@ -597,7 +637,8 @@ export const createCliProvider = (adapter: CliAdapter, options: CliProviderOptio
           }),
         }),
       );
-      const run = runCli(adapter, binary, request, (event) => {
+      const watchMcp = (mcp: McpTurnHandle) => writer.watchMcp(mcp);
+      const run = runCli(adapter, binary, request, watchMcp, (event) => {
         writer.write(event);
         if (CliEvent.$is("UsageReported")(event)) {
           usage = event.usage;

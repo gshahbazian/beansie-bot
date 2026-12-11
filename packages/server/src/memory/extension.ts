@@ -1,12 +1,13 @@
-import { defineExtension, defineTool, section } from "@earendil-works/pi-durable";
+import { defineExtension, section } from "@earendil-works/pi-durable";
 import { DateTime, Effect, Schema } from "effect";
 import type { Context as ChordContext } from "@earendil-works/chord/context";
-import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 
 import { DiscordId } from "../discord-id.ts";
 import { getPrompt } from "../prompts.ts";
+import { toolRunner, textResult, toPiTool } from "../runtime/harness-tool.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
 import { LONG_TERM_FILES, MemoryStore, SHORT_TERM_FILE } from "./store.ts";
+import type { HarnessTool } from "../runtime/harness-tool.ts";
 import type { MessageRecord } from "../storage/message-record.ts";
 import type { MemoryError, MemoryFile, MemorySnapshot } from "./store.ts";
 
@@ -68,11 +69,6 @@ const searchParameters = {
   additionalProperties: false,
 } as const;
 
-const textResult = (text: string, isError = false): ToolExecutionResult => ({
-  output: [{ type: "text", text }],
-  isError,
-});
-
 const renderFiles = (snapshot: MemorySnapshot, files: ReadonlyArray<MemoryFile>) =>
   files.map((file) => `### ${file}\n${snapshot.prompt[file]}`).join("\n\n");
 
@@ -93,55 +89,33 @@ const noteFailure = (error: MemoryError) => {
   return `Short-term memory is full: ${error.message}. Keep notes concise, or ask the user to run /dream to consolidate memory.`;
 };
 
-export const memoryExtension = Effect.gen(function* () {
+export const memoryTools = Effect.gen(function* () {
   const store = yield* MemoryStore;
   const db = yield* GatewayDb;
-  const runPromise = Effect.runPromiseWith(yield* Effect.context());
-  const pinned = new WeakMap<object, MemorySnapshot>();
+  const runTool = yield* toolRunner;
 
-  const readSnapshot = () => runPromise(store.snapshot);
-
-  const longTerm = section("long-term-memory", async (_input, context: ChordContext) => {
-    const snapshot = await readSnapshot();
-    pinned.set(context, snapshot);
-    return `${LONG_TERM_INTRO}\n\n${renderFiles(snapshot, LONG_TERM_FILES)}`;
-  });
-
-  const shortTerm = section("short-term-memory", async (_input, context: ChordContext) => {
-    const snapshot = pinned.get(context) ?? (await readSnapshot());
-    pinned.delete(context);
-    return `${SHORT_TERM_INTRO}\n\n${renderFiles(snapshot, [SHORT_TERM_FILE])}`;
-  });
-
-  const runTool = (effect: Effect.Effect<string, string>) =>
-    runPromise(
-      effect.pipe(
-        Effect.map((text) => textResult(text)),
-        Effect.catch((error) => Effect.succeed(textResult(error, true))),
-      ),
-    );
-
-  const noteShortTerm = defineTool({
+  const noteShortTerm: HarnessTool = {
     name: "note_short_term",
     description: getPrompt("tools/note-short-term"),
     parameters: noteParameters,
     replay: "unsafe",
-    execute: (args) =>
+    run: (args, context) =>
       runTool(
         decodeNoteArgs(args).pipe(
           Effect.mapError(() => "Expected { note: string, section?: string }."),
           Effect.flatMap((note) => store.appendShortTerm(note).pipe(Effect.mapError(noteFailure))),
-          Effect.as("Saved to short-term memory."),
+          Effect.as(textResult("Saved to short-term memory.")),
         ),
+        context,
       ),
-  });
+  };
 
-  const searchHistory = defineTool({
+  const searchHistory: HarnessTool = {
     name: "search_history",
     description: getPrompt("tools/search-history"),
     parameters: searchParameters,
     replay: "safe",
-    execute: (args) =>
+    run: (args, context) =>
       runTool(
         decodeSearchArgs(args).pipe(
           Effect.mapError(
@@ -157,15 +131,41 @@ export const memoryExtension = Effect.gen(function* () {
               .pipe(Effect.mapError(() => "Could not search message history.")),
           ),
           Effect.map((hits) =>
-            hits.length === 0 ? "No matching messages." : hits.map(formatHit).join("\n"),
+            textResult(
+              hits.length === 0 ? "No matching messages." : hits.map(formatHit).join("\n"),
+            ),
           ),
         ),
+        context,
       ),
+  };
+
+  return [noteShortTerm, searchHistory];
+});
+
+export const memoryExtension = Effect.gen(function* () {
+  const store = yield* MemoryStore;
+  const runPromise = Effect.runPromiseWith(yield* Effect.context());
+  const pinned = new WeakMap<object, MemorySnapshot>();
+  const tools = yield* memoryTools;
+
+  const readSnapshot = () => runPromise(store.snapshot);
+
+  const longTerm = section("long-term-memory", async (_input, context: ChordContext) => {
+    const snapshot = await readSnapshot();
+    pinned.set(context, snapshot);
+    return `${LONG_TERM_INTRO}\n\n${renderFiles(snapshot, LONG_TERM_FILES)}`;
+  });
+
+  const shortTerm = section("short-term-memory", async (_input, context: ChordContext) => {
+    const snapshot = pinned.get(context) ?? (await readSnapshot());
+    pinned.delete(context);
+    return `${SHORT_TERM_INTRO}\n\n${renderFiles(snapshot, [SHORT_TERM_FILE])}`;
   });
 
   return defineExtension({
     name: "memory",
     sections: [longTerm, shortTerm],
-    tools: [noteShortTerm, searchHistory],
+    tools: tools.map(toPiTool),
   });
 });

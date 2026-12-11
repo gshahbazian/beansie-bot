@@ -56,6 +56,7 @@ import type { Scope } from "effect";
 
 import { browseExtension } from "../browse/extension.ts";
 import { AppConfig } from "../config.ts";
+import { BeansieMcpService } from "../mcp/service.ts";
 import { memoryExtension } from "../memory/extension.ts";
 import { t3Extension } from "../t3/extension.ts";
 import { schedulerExtension } from "../watchers/scheduler-extension.ts";
@@ -489,6 +490,7 @@ const makePiDurable = Effect.fnUntraced(function* (
   const router = yield* BackendRouter;
   const host = yield* HostEnvironment;
   const cliStatus = yield* CliStatusBus;
+  const mcp = yield* BeansieMcpService;
   const runFork = Effect.runForkWith(yield* Effect.context());
 
   const registry = createRegistry();
@@ -779,6 +781,23 @@ const makePiDurable = Effect.fnUntraced(function* (
     ).pipe(Effect.map((page) => page.items));
   };
 
+  const withCliImages = Effect.fnUntraced(function* (
+    events: ReadonlyArray<TurnEvent>,
+    submissionId: SubmissionId,
+  ) {
+    const completedAt = events.findIndex(TurnEvent.$is("Completed"));
+    if (completedAt === -1) {
+      return events;
+    }
+    const images = yield* mcp.drainImages([String(submissionId)]);
+    if (images.length === 0) {
+      return events;
+    }
+    const callId = `cli-${submissionId}-${SCREENSHOT_TOOL}`;
+    const result = TurnEvent.ToolResult({ callId, name: SCREENSHOT_TOOL, isError: false, images });
+    return [...events.slice(0, completedAt), result, ...events.slice(completedAt)];
+  });
+
   const settledEvents = Effect.fnUntraced(function* (
     conversation: Conversation,
     submission: SubmissionRecord,
@@ -804,7 +823,7 @@ const makePiDurable = Effect.fnUntraced(function* (
       .map((entry) => textOf(assistantMessage(entry)?.content ?? []))
       .join("");
     events.push(TurnEvent.Completed({ entryId: String(answer), text }));
-    return Stream.fromIterable(events);
+    return Stream.fromIterable(yield* withCliImages(events, submission.id));
   });
 
   const startTurn = Effect.fnUntraced(
@@ -834,13 +853,17 @@ const makePiDurable = Effect.fnUntraced(function* (
       return views.pipe(
         Stream.mapEffect((view) =>
           callHarness("sendMessage", (context) => submission.status(context)).pipe(
-            Effect.map((status) => {
-              const events = Stream.fromIterable(tracker.advance(view, status));
-              if (isUnsettled(view, submission.id)) {
-                return events;
-              }
-              return Stream.concat(events, failUnanswered(status));
-            }),
+            Effect.flatMap((status) =>
+              withCliImages(tracker.advance(view, status), submission.id).pipe(
+                Effect.map((advanced) => {
+                  const events = Stream.fromIterable(advanced);
+                  if (isUnsettled(view, submission.id)) {
+                    return events;
+                  }
+                  return Stream.concat(events, failUnanswered(status));
+                }),
+              ),
+            ),
           ),
         ),
         Stream.flatMap((events) => events),

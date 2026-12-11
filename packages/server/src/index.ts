@@ -7,9 +7,11 @@ import { AlertsService } from "./alerts.ts";
 import { BrowseService } from "./browse/client.ts";
 import { AppConfig } from "./config.ts";
 import { DiscordService } from "./discord/client.ts";
+import { McpRouteLayer } from "./http-mcp.ts";
 import { SessionsSseRouteLayer } from "./http-sse.ts";
 import { BeansieApiLayer, LoopbackGuardLayer } from "./http.ts";
 import { LogFilesLive } from "./logging.ts";
+import { BeansieMcpService } from "./mcp/service.ts";
 import { DreamService } from "./memory/dream.ts";
 import { MemoryStore } from "./memory/store.ts";
 import { CliStatusBus } from "./runtime/cli-providers/status.ts";
@@ -25,7 +27,7 @@ import { SchedulerService } from "./watchers/scheduler.ts";
 const NodeServerLive = Layer.unwrap(
   Effect.gen(function* () {
     const { host, port } = yield* AppConfig;
-    return NodeHttpServer.layer(createServer, { host, port });
+    return NodeHttpServer.layer(() => createServer({ requestTimeout: 0 }), { host, port });
   }),
 );
 
@@ -33,6 +35,7 @@ const StorageLive = Layer.mergeAll(GatewayDb.layer, Transcripts.layer);
 
 const RuntimeLive = DreamService.layer.pipe(
   Layer.provideMerge(PiDurableService.layer),
+  Layer.provideMerge(BeansieMcpService.layer),
   Layer.provideMerge(SchedulerService.layer),
   Layer.provideMerge(
     Layer.mergeAll(
@@ -53,9 +56,15 @@ const DiscordLive = DiscordService.layer.pipe(
   Layer.provideMerge(RuntimeLive),
 );
 
-const HttpLive = HttpRouter.serve(
-  Layer.mergeAll(BeansieApiLayer, SessionsSseRouteLayer, LoopbackGuardLayer),
-).pipe(Layer.provide(NodeServerLive), Layer.provide(DiscordLive));
+const HttpLive = BeansieMcpService.layerServing.pipe(
+  Layer.provideMerge(
+    HttpRouter.serve(
+      Layer.mergeAll(BeansieApiLayer, SessionsSseRouteLayer, McpRouteLayer, LoopbackGuardLayer),
+    ),
+  ),
+  Layer.provide(NodeServerLive),
+  Layer.provide(DiscordLive),
+);
 
 const MainLive = HttpLive.pipe(
   Layer.provide(ObservabilityLive),

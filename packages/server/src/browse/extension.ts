@@ -1,10 +1,11 @@
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { defineExtension } from "@earendil-works/pi-durable";
 import { Effect, Schema } from "effect";
-import type { Context as ChordContext } from "@earendil-works/chord/context";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 
 import { getPrompt } from "../prompts.ts";
+import { toolRunner, textResult, toPiTool } from "../runtime/harness-tool.ts";
 import { BrowseService } from "./client.ts";
+import type { HarnessTool } from "../runtime/harness-tool.ts";
 
 const Text = Schema.String.check(Schema.isPattern(/\S/u, { expected: "non-blank text" }));
 
@@ -45,28 +46,18 @@ const callParameters = {
   additionalProperties: false,
 } as const;
 
-const textResult = (text: string, isError = false): ToolExecutionResult => ({
-  output: [{ type: "text", text }],
-  isError,
-});
-
 const toMessage = Effect.mapError(({ message }: { readonly message: string }) => message);
 
-export const browseExtension = Effect.gen(function* () {
+export const browseTools = Effect.gen(function* () {
   const browse = yield* BrowseService;
-  const runPromise = Effect.runPromiseWith(yield* Effect.context());
+  const runTool = yield* toolRunner;
 
-  const runTool = (effect: Effect.Effect<ToolExecutionResult, string>, context: ChordContext) =>
-    runPromise(effect.pipe(Effect.catch((error) => Effect.succeed(textResult(error, true)))), {
-      signal: context.abortSignal,
-    });
-
-  const browseTools = defineTool({
+  const listTools: HarnessTool = {
     name: "browse_tools",
     description: getPrompt("tools/browse-tools"),
     parameters: toolsParameters,
     replay: "safe",
-    execute: (args, _api, context) =>
+    run: (args, context) =>
       runTool(
         decodeToolsArgs(args).pipe(
           Effect.mapError(() => "Expected {}."),
@@ -75,15 +66,15 @@ export const browseExtension = Effect.gen(function* () {
         ),
         context,
       ),
-  });
+  };
 
-  const browseCall = defineTool({
+  const callTool: HarnessTool = {
     name: "browse_call",
     description: getPrompt("tools/browse-call"),
     parameters: callParameters,
     replay: "unsafe",
-    executionMode: "sequential",
-    execute: (args, _api, context) =>
+    sequential: true,
+    run: (args, context) =>
       runTool(
         decodeCallArgs(args).pipe(
           Effect.mapError(
@@ -94,7 +85,11 @@ export const browseExtension = Effect.gen(function* () {
         ),
         context,
       ),
-  });
+  };
 
-  return defineExtension({ name: "browse", tools: [browseTools, browseCall] });
+  return [listTools, callTool];
 });
+
+export const browseExtension = Effect.map(browseTools, (tools) =>
+  defineExtension({ name: "browse", tools: tools.map(toPiTool) }),
+);

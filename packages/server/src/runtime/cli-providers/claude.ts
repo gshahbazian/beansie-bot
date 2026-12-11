@@ -10,9 +10,22 @@ import {
   toCliModel,
   toDefaultCliModel,
 } from "./shared.ts";
-import type { CliAdapter, CliProviderOptions, CliRequest } from "./shared.ts";
+import type { McpTurnHandle } from "../../mcp/service.ts";
+import type { AuthorizedCliRequest, CliAdapter, CliProviderOptions } from "./shared.ts";
 
 const PROVIDER_ID = "cli-claude";
+const MCP_TOOL_TIMEOUT_MS = "310000";
+
+const mcpConfig = (url: string) =>
+  JSON.stringify({
+    mcpServers: {
+      beansie: {
+        type: "http",
+        url,
+        headers: { Authorization: "Bearer ${BEANSIE_MCP_TOKEN}" },
+      },
+    },
+  });
 
 const ClaudeUsage = Schema.Struct({
   input_tokens: OptionalCount,
@@ -140,7 +153,7 @@ const parseLine = (text: string): ReadonlyArray<CliEvent> =>
     },
   });
 
-const invocation = (request: CliRequest) => {
+const invocation = (request: AuthorizedCliRequest, mcp: McpTurnHandle | undefined) => {
   const args = [
     "-p",
     "--output-format",
@@ -156,12 +169,17 @@ const invocation = (request: CliRequest) => {
   if (request.systemPrompt !== "") {
     args.push("--system-prompt", request.systemPrompt);
   }
-  if (request.toolsEnabled) {
-    args.push("--dangerously-skip-permissions");
-  } else {
+  if (!request.toolsEnabled) {
     args.push("--tools", "", "--strict-mcp-config");
+    return { args, stdin: request.prompt };
   }
-  return { args, stdin: request.prompt };
+  if (mcp === undefined) {
+    args.push("--dangerously-skip-permissions");
+    return { args, stdin: request.prompt };
+  }
+  args.push("--mcp-config", mcpConfig(mcp.url), "--dangerously-skip-permissions");
+  const env = { ...mcp.env, MCP_TOOL_TIMEOUT: MCP_TOOL_TIMEOUT_MS };
+  return { args, stdin: request.prompt, env };
 };
 
 const adapter: CliAdapter = {
@@ -175,6 +193,7 @@ const adapter: CliAdapter = {
     toCliModel(PROVIDER_ID, getBuiltinModel("anthropic", "claude-haiku-5-5"), "haiku"),
     ...getBuiltinModels("anthropic").map((model) => toCliModel(PROVIDER_ID, model)),
   ],
+  supportsMcp: true,
   invocation,
   parseLine,
 };

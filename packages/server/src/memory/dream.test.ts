@@ -16,6 +16,7 @@ import { SqlClient } from "effect/sql";
 import { describe, expect, it } from "vitest";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 
+import { BeansieMcpService } from "../mcp/service.ts";
 import { BrowseService } from "../browse/client.ts";
 import { AppConfig } from "../config.ts";
 import { runScoped, waitUntil } from "../discord/testing.ts";
@@ -94,6 +95,7 @@ models:
 
   const layer = DreamService.layer.pipe(
     Layer.provideMerge(PiDurableService.layer),
+    Layer.provideMerge(BeansieMcpService.layerDisabled),
     Layer.provideMerge(SchedulerService.layer),
     Layer.provideMerge(
       Layer.mergeAll(

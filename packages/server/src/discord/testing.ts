@@ -4,6 +4,7 @@ import { NodeServices } from "@effect/platform-node";
 import { ChannelType, MessageType, SnowflakeUtil } from "discord.js";
 import { ConfigProvider, Effect, FileSystem, Layer, Logger, Option, Schedule } from "effect";
 
+import { BeansieMcpService } from "../mcp/service.ts";
 import { BrowseService } from "../browse/client.ts";
 import { AppConfig } from "../config.ts";
 import { DreamService } from "../memory/dream.ts";
@@ -262,6 +263,11 @@ export const setupDiscord = Effect.fnUntraced(function* (
     never,
     FileSystem.FileSystem | Path.Path
   > = BrowseService.layerDisabled,
+  mcp: Layer.Layer<
+    BeansieMcpService,
+    never,
+    MemoryStore | GatewayDb | T3CodeService | SchedulerService | BrowseService
+  > = BeansieMcpService.layerDisabled,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const baseDir = yield* fs.makeTempDirectoryScoped();
@@ -294,6 +300,7 @@ models:
     Layer.provideMerge(discord.layer),
     Layer.provideMerge(DreamService.layer),
     Layer.provideMerge(PiDurableService.layer),
+    Layer.provideMerge(mcp),
     Layer.provideMerge(SchedulerService.layer),
     Layer.provideMerge(
       Layer.mergeAll(
@@ -309,7 +316,7 @@ models:
     Layer.provide(AppConfig.layerFrom(baseDir, "config.yaml")),
     Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnvRecord(env))),
   );
-  return { baseDir, discord, faux, layer };
+  return { baseDir, discord, faux, models, layer };
 });
 
 export const runVisibleCommand = Effect.fnUntraced(function* (

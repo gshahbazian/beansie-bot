@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import type { Message, ToolCall, TranscriptContext } from "@earendil-works/pi-ai";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 
+import { BeansieMcpService } from "../mcp/service.ts";
 import { BrowseService } from "../browse/client.ts";
 import { AppConfig } from "../config.ts";
 import { CliStatusBus } from "../runtime/cli-providers/status.ts";
@@ -35,6 +36,7 @@ const setup = Effect.fnUntraced(function* () {
   const models = createModels();
   models.setProvider(faux.provider);
   const layer = PiDurableService.layer.pipe(
+    Layer.provideMerge(BeansieMcpService.layerDisabled),
     Layer.provideMerge(SchedulerService.layer),
     Layer.provideMerge(
       Layer.mergeAll(

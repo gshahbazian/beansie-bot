@@ -1,11 +1,11 @@
-import { defineExtension, defineTool } from "@earendil-works/pi-durable";
+import { defineExtension } from "@earendil-works/pi-durable";
 import { Effect, Schema } from "effect";
-import type { Context as ChordContext } from "@earendil-works/chord/context";
-import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 
 import { truncate } from "../discord/format.ts";
 import { getPrompt } from "../prompts.ts";
+import { toolRunner, textResult, toPiTool } from "../runtime/harness-tool.ts";
 import { T3CodeService } from "./client.ts";
+import type { HarnessTool, HarnessToolContext } from "../runtime/harness-tool.ts";
 import type { T3ThreadView } from "./client.ts";
 
 const MAX_SHOW_MESSAGES = 50;
@@ -162,34 +162,26 @@ const stopParameters = {
   additionalProperties: false,
 } as const;
 
-const textResult = (text: string, isError = false): ToolExecutionResult => ({
-  output: [{ type: "text", text }],
-  isError,
-});
-
 const invalidArgs = (expected: string) => Effect.mapError(() => `Expected ${expected}.`);
 
-export const t3Extension = Effect.gen(function* () {
+export const t3Tools = Effect.gen(function* () {
   const t3 = yield* T3CodeService;
-  const runPromise = Effect.runPromiseWith(yield* Effect.context());
+  const runner = yield* toolRunner;
 
-  const runTool = <A>(effect: Effect.Effect<A, string>, context: ChordContext) =>
-    runPromise(
-      effect.pipe(
-        Effect.map((value) => textResult(render(value))),
-        Effect.catch((error) => Effect.succeed(textResult(error, true))),
-      ),
-      { signal: context.abortSignal },
+  const runTool = <A>(effect: Effect.Effect<A, string>, context: HarnessToolContext) =>
+    runner(
+      Effect.map(effect, (value) => textResult(render(value))),
+      context,
     );
 
   const fromT3 = Effect.mapError(({ message }: { readonly message: string }) => message);
 
-  const t3Projects = defineTool({
+  const t3Projects: HarnessTool = {
     name: "t3_projects",
     description: getPrompt("tools/t3-projects"),
     parameters: projectsParameters,
     replay: "safe",
-    execute: (args, _api, context) =>
+    run: (args, context) =>
       runTool(
         decodeProjectsArgs(args).pipe(
           invalidArgs("{}"),
@@ -197,14 +189,14 @@ export const t3Extension = Effect.gen(function* () {
         ),
         context,
       ),
-  });
+  };
 
-  const t3Start = defineTool({
+  const t3Start: HarnessTool = {
     name: "t3_start",
     description: getPrompt("tools/t3-start"),
     parameters: startParameters,
     replay: "unsafe",
-    execute: (args, _api, context) =>
+    run: (args, context) =>
       runTool(
         decodeStartArgs(args).pipe(
           invalidArgs(
@@ -214,14 +206,14 @@ export const t3Extension = Effect.gen(function* () {
         ),
         context,
       ),
-  });
+  };
 
-  const t3Send = defineTool({
+  const t3Send: HarnessTool = {
     name: "t3_send",
     description: getPrompt("tools/t3-send"),
     parameters: sendParameters,
     replay: "unsafe",
-    execute: (args, _api, context) =>
+    run: (args, context) =>
       runTool(
         decodeSendArgs(args).pipe(
           invalidArgs(`{ threadId: string, message: string, mode?: ${SEND_MODES.join(" | ")} }`),
@@ -229,14 +221,14 @@ export const t3Extension = Effect.gen(function* () {
         ),
         context,
       ),
-  });
+  };
 
-  const t3Show = defineTool({
+  const t3Show: HarnessTool = {
     name: "t3_show",
     description: getPrompt("tools/t3-show"),
     parameters: showParameters,
     replay: "safe",
-    execute: (args, _api, context) =>
+    run: (args, context) =>
       runTool(
         decodeShowArgs(args).pipe(
           invalidArgs(`{ threadId: string, limit?: 1-${MAX_SHOW_MESSAGES} }`),
@@ -247,14 +239,14 @@ export const t3Extension = Effect.gen(function* () {
         ),
         context,
       ),
-  });
+  };
 
-  const t3Stop = defineTool({
+  const t3Stop: HarnessTool = {
     name: "t3_stop",
     description: getPrompt("tools/t3-stop"),
     parameters: stopParameters,
     replay: "unsafe",
-    execute: (args, _api, context) =>
+    run: (args, context) =>
       runTool(
         decodeStopArgs(args).pipe(
           invalidArgs("{ threadId: string, reason?: string }"),
@@ -262,10 +254,11 @@ export const t3Extension = Effect.gen(function* () {
         ),
         context,
       ),
-  });
+  };
 
-  return defineExtension({
-    name: "t3",
-    tools: [t3Projects, t3Start, t3Send, t3Show, t3Stop],
-  });
+  return [t3Projects, t3Start, t3Send, t3Show, t3Stop];
 });
+
+export const t3Extension = Effect.map(t3Tools, (tools) =>
+  defineExtension({ name: "t3", tools: tools.map(toPiTool) }),
+);

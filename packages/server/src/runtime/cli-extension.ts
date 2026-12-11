@@ -9,6 +9,7 @@ import {
 import { Effect, Schema } from "effect";
 import type { Message } from "@earendil-works/pi-ai";
 
+import { BeansieMcpService } from "../mcp/service.ts";
 import { getPrompt, renderPrompt } from "../prompts.ts";
 import {
   authorizeCliRequest,
@@ -39,6 +40,7 @@ const lastAnsweredByCli = (messages: ReadonlyArray<Message>) => {
 
 export const cliExtension = Effect.gen(function* () {
   const router = yield* BackendRouter;
+  const mcp = yield* BeansieMcpService;
   const runPromise = Effect.runPromiseWith(yield* Effect.context());
   const cliConversations = new Set<string>();
 
@@ -57,7 +59,12 @@ export const cliExtension = Effect.gen(function* () {
         conversationId: String(api.conversationId),
         submissionIds: live.run.inputs.map(String),
       };
-      return { payload: authorizeCliRequest(payload, { cwd: agent.cwd ?? payload.cwd, turn }) };
+      const grant = {
+        cwd: agent.cwd ?? payload.cwd,
+        turn,
+        registerMcpTurn: mcp.registerTurn(turn),
+      };
+      return { payload: authorizeCliRequest(payload, grant) };
     },
   });
 

@@ -20,6 +20,7 @@ import { describe, expect, it } from "vitest";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import type { Message, TranscriptContext } from "@earendil-works/pi-ai";
 
+import { BeansieMcpService } from "../mcp/service.ts";
 import { BrowseService } from "../browse/client.ts";
 import { AppConfig } from "../config.ts";
 import { MemoryStore } from "../memory/store.ts";
@@ -88,6 +89,7 @@ const setup = Effect.fnUntraced(function* (cliEnv?: Record<string, string>) {
 
   const router = cliEnv === undefined ? BackendRouter.layerModels(models) : BackendRouter.layer;
   const layer = PiDurableService.layer.pipe(
+    Layer.provide(BeansieMcpService.layerDisabled),
     Layer.provide(SchedulerService.layer),
     Layer.provide(
       Layer.mergeAll(

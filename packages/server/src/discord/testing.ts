@@ -25,7 +25,7 @@ import { DiscordError, DiscordTransport } from "./transport.ts";
 import type { Message } from "@earendil-works/pi-ai";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import type { Path, Scope } from "effect";
-import type { CommandRequest } from "./commands.ts";
+import type { AutocompleteChoice, CommandRequest } from "./commands.ts";
 import type { DiscordChannel, InboundMessage, OutboundFile, OutboundMessage } from "./transport.ts";
 
 export const GUILD = "100000000000000001";
@@ -357,6 +357,27 @@ export const runVisibleCommand = Effect.fnUntraced(function* (
   };
   yield* commands.handleCommand(request);
   return { reply: replies.join("\n"), ephemeral };
+});
+
+export const runAutocomplete = Effect.fnUntraced(function* (
+  commandName: string,
+  focusedOption: string,
+  query: string,
+) {
+  const commands = yield* DiscordCommands;
+  const choices: Array<AutocompleteChoice> = [];
+  yield* commands.handleAutocomplete({
+    commandName,
+    focusedOption,
+    guildId: GUILD,
+    userId: OWNER,
+    query,
+    respond: (offered) =>
+      Effect.sync(() => {
+        choices.push(...offered);
+      }),
+  });
+  return choices;
 });
 
 export const runCommand = (

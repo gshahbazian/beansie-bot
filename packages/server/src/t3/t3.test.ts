@@ -4,7 +4,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/provid
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { Effect, Redacted, Schema } from "effect";
+import { Effect, Option, Redacted, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from "node:http";
 import type { Message } from "@earendil-works/pi-ai";
@@ -12,11 +12,14 @@ import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 
 import {
   recoverTurns,
+  getBinding,
   handle,
+  runAutocomplete,
   runScoped,
   runVisibleCommand,
   setupDiscord,
 } from "../discord/testing.ts";
+import { PiDurableService } from "../runtime/pi-durable.ts";
 import { T3_NOT_CONFIGURED, T3CodeService } from "./client.ts";
 
 const TOKEN = "t3-secret";
@@ -464,9 +467,13 @@ describe("T3CodeService", () => {
         yield* handle(ask);
         expect(discord.replyTo(ask)?.content).toBe(`Started ${URL_PREFIX}/thread-1`);
 
+        expect(yield* runAutocomplete("t3", "project", "DUST")).toEqual([
+          { name: "dusty · /repo/dusty", value: "p-dusty" },
+          { name: "dusty · /forks/dusty", value: "p-dusty-2" },
+        ]);
+
         const started = yield* runVisibleCommand(general, "t3 start", {
-          title: "Fix the flaky test",
-          message: "fix the flaky test",
+          message: "\n  Fix the   flaky test\nIt fails on CI.",
           project: "beansie-bot",
           worktree: "origin/main",
           branch: "gabe/fix-flaky",
@@ -479,7 +486,18 @@ describe("T3CodeService", () => {
             "**Thread:** `thread-2`",
           ].join("\n"),
         });
-        expect(mock.calls.at(-1)?.args).toMatchObject({ projectId: "p-beansie" });
+        expect(mock.calls.at(-1)?.args).toMatchObject({
+          projectId: "p-beansie",
+          title: "Fix the flaky test",
+        });
+        const binding = yield* getBinding(general);
+        const session = yield* PiDurableService.use((pi) =>
+          pi.getSession(binding?.sessionId ?? ""),
+        );
+        expect(Option.getOrThrow(session).messages.at(-1)?.message).toMatchObject({
+          role: "user",
+          content: `[/t3 start]: I started the T3 Code thread "Fix the flaky test" (threadId: thread-2, link: ${URL_PREFIX}/thread-2) with this task:\nFix the   flaky test\nIt fails on CI.`,
+        });
 
         const deepLink = yield* runVisibleCommand(general, "t3 start", {
           title: DEEP_LINK_TITLE,

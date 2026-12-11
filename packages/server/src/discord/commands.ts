@@ -68,6 +68,7 @@ const SUMMARIZE_INSTRUCTIONS = getPrompt("summarize/instructions");
 const MAX_SUMMARIZE_CHARS = 80_000;
 const PUBLIC_REPLIES = new Set(["new", "model", "t3 start"]);
 const MAX_T3_TITLE_LENGTH = 100;
+const DEFAULT_T3_TITLE_LENGTH = 60;
 const T3_PROJECT_PAGE_SIZE = 100;
 const MAX_T3_PROJECT_PAGES = 100;
 
@@ -100,12 +101,20 @@ type CommandHandler = (
   SessionError | DiscordError | RequestRejected | TranscriptError | T3CodeError
 >;
 
+export interface AutocompleteChoice {
+  readonly name: string;
+  readonly value: string;
+}
+
 export interface AutocompleteRequest {
   readonly commandName: string;
+  readonly focusedOption: string;
   readonly guildId: string | null;
   readonly userId: string;
   readonly query: string;
-  readonly respond: (choices: ReadonlyArray<string>) => Effect.Effect<void, DiscordError>;
+  readonly respond: (
+    choices: ReadonlyArray<AutocompleteChoice>,
+  ) => Effect.Effect<void, DiscordError>;
 }
 
 const nameOption = (option: SlashCommandStringOption) =>
@@ -175,19 +184,19 @@ export const COMMAND_DEFINITIONS = [
         .setName("start")
         .setDescription("Start a T3 Code thread and link to it")
         .addStringOption((option) =>
-          option
-            .setName("title")
-            .setDescription("Thread title")
-            .setMaxLength(MAX_T3_TITLE_LENGTH)
-            .setRequired(true),
-        )
-        .addStringOption((option) =>
           option.setName("message").setDescription("Task for the T3 Code agent").setRequired(true),
         )
         .addStringOption((option) =>
           option
             .setName("project")
-            .setDescription("Project ID, name, or path (defaults to this channel's project)"),
+            .setDescription("Project ID, name, or path (defaults to this channel's project)")
+            .setAutocomplete(true),
+        )
+        .addStringOption((option) =>
+          option
+            .setName("title")
+            .setDescription("Thread title (defaults to the start of the message)")
+            .setMaxLength(MAX_T3_TITLE_LENGTH),
         )
         .addBooleanOption((option) =>
           option.setName("scratch").setDescription("Start in a new scratch folder with no project"),
@@ -298,6 +307,25 @@ const formatT3Projects = ({
     return `${header}\nNo projects are registered in T3 Code yet.`;
   }
   return boundedList(header, projects.map(formatT3Project), hasMore);
+};
+
+const defaultT3Title = (message: string) => {
+  const firstLine = message
+    .split("\n")
+    .map((line) => line.replaceAll(/\s+/gu, " ").trim())
+    .find((line) => line.length > 0);
+  return truncate(firstLine ?? "T3 task", DEFAULT_T3_TITLE_LENGTH);
+};
+
+const projectChoice = ({ projectId, name, path }: T3Project): AutocompleteChoice => ({
+  name: truncate(`${name} · ${path}`, MAX_CHOICE_LENGTH),
+  value: projectId,
+});
+
+const projectMatchesQuery = (query: string) => {
+  const needle = query.trim().toLowerCase();
+  return ({ projectId, name, path }: T3Project) =>
+    [projectId, name, path].some((field) => field.toLowerCase().includes(needle));
 };
 
 const normalizePath = (path: string) => (path.length > 1 ? path.replace(/\/+$/u, "") : path);
@@ -835,12 +863,34 @@ const makeDiscordCommands = Effect.gen(function* () {
     return yield* findProject(defaultPath);
   });
 
+  const noteT3Launch = Effect.fnUntraced(
+    function* (channelId: string, { threadId, title, link }: T3LaunchResult, message: string) {
+      const binding = yield* db.getChannelSession(channelId);
+      if (Option.isNone(binding)) {
+        return;
+      }
+      const note = [
+        `[/t3 start]: I started the T3 Code thread "${title}" (threadId: ${threadId}, link: ${link}) with this task:`,
+        message,
+      ].join("\n");
+      yield* sessions.withLock(
+        channelId,
+        pi.appendPassiveUserMessage(binding.value.sessionId, note, {
+          requestId: `t3-start:${threadId}`,
+        }),
+      );
+    },
+    Effect.catch((error) =>
+      Effect.logWarning("Could not note the T3 launch in the conversation", errorForLog(error)),
+    ),
+  );
+
   const startT3Thread = Effect.fnUntraced(function* (
     request: CommandRequest,
     channel: DiscordChannel,
   ) {
-    const title = yield* requireOption(request, "title");
     const message = yield* requireOption(request, "message");
+    const title = optionalOption(request, "title") ?? defaultT3Title(message);
     const scratch = request.getBooleanOption("scratch") === true ? true : undefined;
     const worktree = optionalOption(request, "worktree");
     const branch = optionalOption(request, "branch");
@@ -862,6 +912,7 @@ const makeDiscordCommands = Effect.gen(function* () {
       branch,
     });
     yield* request.editReply(formatT3Started(launched, branch));
+    yield* noteT3Launch(channel.id, launched, message);
   });
 
   const listT3Projects = Effect.fnUntraced(function* (request: CommandRequest) {
@@ -976,8 +1027,34 @@ const makeDiscordCommands = Effect.gen(function* () {
     const needle = query.trim().toLowerCase();
     return choices
       .filter((id) => id.length <= MAX_CHOICE_LENGTH && id.toLowerCase().includes(needle))
-      .slice(0, MAX_CHOICES);
+      .slice(0, MAX_CHOICES)
+      .map((id): AutocompleteChoice => ({ name: id, value: id }));
   });
+
+  const findProjects = Effect.fnUntraced(function* ({ query }: AutocompleteRequest) {
+    if (!t3.enabled) {
+      return [];
+    }
+    const { projects } = yield* listAllProjects();
+    return projects.filter(projectMatchesQuery(query)).slice(0, MAX_CHOICES).map(projectChoice);
+  });
+
+  const findChoices = (request: AutocompleteRequest) => {
+    if (request.commandName === "t3" && request.focusedOption === "project") {
+      return findProjects(request).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not list T3 Code projects", errorForLog(error)).pipe(
+            Effect.as([]),
+          ),
+        ),
+      );
+    }
+    return findModels(request).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not list models", errorForLog(error)).pipe(Effect.as([])),
+      ),
+    );
+  };
 
   const handleAutocomplete = Effect.fnUntraced(
     function* (request: AutocompleteRequest) {
@@ -989,12 +1066,7 @@ const makeDiscordCommands = Effect.gen(function* () {
         yield* request.respond([]);
         return;
       }
-      const choices = yield* findModels(request).pipe(
-        Effect.catch((error) =>
-          Effect.logWarning("Could not list models", errorForLog(error)).pipe(Effect.as([])),
-        ),
-      );
-      yield* request.respond(choices);
+      yield* request.respond(yield* findChoices(request));
     },
     Effect.catch((error) =>
       Effect.logWarning("Could not answer an autocomplete request", errorForLog(error)),

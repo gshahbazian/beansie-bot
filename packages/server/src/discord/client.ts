@@ -356,16 +356,20 @@ const toCommandRequest = (interaction: ChatInputCommandInteraction): CommandRequ
     ).pipe(Effect.asVoid),
 });
 
-const toAutocompleteRequest = (interaction: AutocompleteInteraction): AutocompleteRequest => ({
-  commandName: interaction.commandName,
-  guildId: interaction.guildId,
-  userId: interaction.user.id,
-  query: interaction.options.getFocused(),
-  respond: (choices) =>
-    request("autocomplete", () =>
-      interaction.respond(choices.map((choice) => ({ name: choice, value: choice }))),
-    ),
-});
+const toAutocompleteRequest = (interaction: AutocompleteInteraction): AutocompleteRequest => {
+  const focused = interaction.options.getFocused(true);
+  return {
+    commandName: interaction.commandName,
+    focusedOption: focused.name,
+    guildId: interaction.guildId,
+    userId: interaction.user.id,
+    query: String(focused.value),
+    respond: (choices) =>
+      request("autocomplete", () =>
+        interaction.respond(choices.map(({ name, value }) => ({ name, value }))),
+      ),
+  };
+};
 
 const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildId: string) {
   const { discord } = yield* AppConfig;

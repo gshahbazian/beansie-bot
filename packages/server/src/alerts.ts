@@ -58,6 +58,20 @@ export const formatDuration = (millis: number) => {
   return parts.slice(0, 2).join(" ");
 };
 
+export const postAlert = (channelId: string | undefined, content: string, send: AlertSender) => {
+  const logged = Effect.logInfo(content);
+  if (channelId === undefined) {
+    return logged;
+  }
+  return logged.pipe(
+    Effect.andThen(send(channelId, { content })),
+    Effect.catch((error) =>
+      Effect.logWarning("Could not post to the alerts channel", errorForLog(error)),
+    ),
+    Effect.asVoid,
+  );
+};
+
 const startupNotice = (snapshot: StartupSnapshot, now: number) => {
   if (snapshot.isFirstBoot) {
     return "🟢 beansie-bot started (first boot).";
@@ -125,20 +139,8 @@ const makeAlerts = Effect.gen(function* () {
     ),
   );
 
-  const post = (content: string, send: AlertSender) => {
-    const logged = Effect.logInfo(content);
-    const channelId = discord.alertsChannelId;
-    if (channelId === undefined) {
-      return logged;
-    }
-    return logged.pipe(
-      Effect.andThen(send(channelId, { content })),
-      Effect.catch((error) =>
-        Effect.logWarning("Could not post to the alerts channel", errorForLog(error)),
-      ),
-      Effect.asVoid,
-    );
-  };
+  const post = (content: string, send: AlertSender) =>
+    postAlert(discord.alertsChannelId, content, send);
 
   const postInBackground = (content: string, send: AlertSender) =>
     post(content, send).pipe(Effect.forkIn(scope), Effect.asVoid);

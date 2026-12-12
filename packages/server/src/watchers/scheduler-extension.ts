@@ -85,16 +85,19 @@ export const schedulerTools = Effect.gen(function* () {
       return yield* Effect.fail("add needs name, prompt, and scheduleKind.");
     }
     const job = yield* scheduler
-      .createJob({
-        discordChannelId: channelId,
-        name,
-        prompt,
-        scheduleKind,
-        cronExpr: args.cronExpr,
-        runAt: args.runAt,
-        threadMode: args.threadMode,
-        modelOverride: args.modelOverride,
-      })
+      .createJob(
+        {
+          discordChannelId: channelId,
+          name,
+          prompt,
+          scheduleKind,
+          cronExpr: args.cronExpr,
+          runAt: args.runAt,
+          threadMode: args.threadMode,
+          modelOverride: args.modelOverride,
+        },
+        "schedule_job",
+      )
       .pipe(toMessage);
     return toJobView(job);
   });
@@ -111,13 +114,13 @@ export const schedulerTools = Effect.gen(function* () {
       case "resume": {
         const id = yield* requireId(args);
         const job = yield* scheduler
-          .setEnabled(id, args.action === "resume", channelId)
+          .setEnabled(id, args.action === "resume", "schedule_job", channelId)
           .pipe(toMessage);
         return toJobView(job);
       }
       case "delete": {
         const id = yield* requireId(args);
-        yield* scheduler.deleteJob(id, channelId).pipe(toMessage);
+        yield* scheduler.deleteJob(id, "schedule_job", channelId).pipe(toMessage);
         return { deleted: id };
       }
       case "run": {

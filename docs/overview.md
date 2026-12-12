@@ -10,20 +10,20 @@ Beansie is a single-user assistant that runs as a TypeScript and Effect 4.2 serv
 - **Tools** include local shell and file access, shared memory, and scheduled jobs. T3 Code delegation uses T3's Streamable HTTP MCP server. OpenCode Browse uses a lazily started `browse mcp` process over stdio to drive your logged-in browser. Browse screenshots can be attached to the Discord reply.
 - **Scheduled jobs** belong to a Discord text channel. A local-time cron or one-shot timestamp triggers a full turn, either in a fresh public thread or in the channel's active session. The bot posts a short `⏰ <name>` trigger and runs the turn with the full saved prompt. The scheduler coalesces missed ticks and prevents overlapping runs of the same job.
 - **Memory and Dream** share core Markdown files across sessions. The Dream job reads new Discord message records from `message_map`, consolidates them with a native model, commits changes in the memory Git repo, and reports to `#dream-log` when configured. In-process cron defaults to 03:00 local time. `/dream` and the HTTP API also trigger it.
-- **Observability** uses daily logs, `/health`, Discord startup, reconnect, and Dream alerts, an optional external heartbeat, and optional standard OTLP export.
+- **Observability** uses daily logs, `/health`, Discord startup, reconnect, schedule change, and Dream alerts, an optional external heartbeat, and optional standard OTLP export.
 
 ## Discord
 
 Use a private guild with the bot and your allowlisted account. The bot uses ordinary text channels and public or private threads. Create channels yourself. A typical layout uses these channels.
 
-| Channel      | Use                                                          |
-| ------------ | ------------------------------------------------------------ |
-| `#general`   | Day-to-day chat                                              |
-| `#research`  | Research and longer discussions                              |
-| `#ops`       | Host tasks and recurring work                                |
-| `#coding`    | Coding conversations and T3 handoffs                         |
-| `#alerts`    | Startup, long reconnects, and Dream failures or overdue runs |
-| `#dream-log` | Dream summaries and Git diff stats                           |
+| Channel      | Use                                                                            |
+| ------------ | ------------------------------------------------------------------------------ |
+| `#general`   | Day-to-day chat                                                                |
+| `#research`  | Research and longer discussions                                                |
+| `#ops`       | Host tasks and recurring work                                                  |
+| `#coding`    | Coding conversations and T3 handoffs                                           |
+| `#alerts`    | Startup, long reconnects, schedule changes, and Dream failures or overdue runs |
+| `#dream-log` | Dream summaries and Git diff stats                                             |
 
 Channel names are conventions. Configure the last two by ID.
 

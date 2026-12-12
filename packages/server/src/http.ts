@@ -682,7 +682,7 @@ const SchedulesGroupLive = HttpApiBuilder.group(BeansieApi, "schedules", (handle
             new InvalidRequest({ message: "PATCH /schedules/:id takes only { enabled: boolean }" }),
         ),
       );
-      return toJobView(yield* scheduler.setEnabled(id, enabled));
+      return toJobView(yield* scheduler.setEnabled(id, enabled, "HTTP"));
     });
 
     return handlers
@@ -694,7 +694,7 @@ const SchedulesGroupLive = HttpApiBuilder.group(BeansieApi, "schedules", (handle
       )
       .handle("create", ({ payload }) => {
         const { channelId, ...rest } = payload;
-        return scheduler.createJob({ ...rest, discordChannelId: channelId }).pipe(
+        return scheduler.createJob({ ...rest, discordChannelId: channelId }, "HTTP").pipe(
           Effect.map((job) => CreatedSchedule.make(toJobView(job))),
           Effect.mapError(toScheduleHttpError),
         );
@@ -704,7 +704,7 @@ const SchedulesGroupLive = HttpApiBuilder.group(BeansieApi, "schedules", (handle
       )
       .handle("delete", ({ params }) =>
         parseScheduleId(params.id).pipe(
-          Effect.flatMap((id) => scheduler.deleteJob(id)),
+          Effect.flatMap((id) => scheduler.deleteJob(id, "HTTP")),
           Effect.as({ ok: true as const }),
           Effect.mapError(toScheduleHttpError),
         ),

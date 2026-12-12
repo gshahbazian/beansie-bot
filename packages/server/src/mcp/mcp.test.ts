@@ -396,6 +396,7 @@ describe("BeansieMcpService", () => {
         yield* Effect.flatMap(SchedulerService, (scheduler) =>
           scheduler.attachExecutor({
             fetchChannel: transport.fetchChannel,
+            sendMessage: transport.sendMessage,
             execute: () => Effect.succeed("completed" as const),
           }),
         );

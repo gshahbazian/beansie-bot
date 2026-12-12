@@ -932,15 +932,15 @@ const makeDiscordCommands = Effect.gen(function* () {
   ) {
     switch (request.subcommand) {
       case "pause": {
-        const job = yield* scheduler.setEnabled(id, false, channelId);
+        const job = yield* scheduler.setEnabled(id, false, "/schedule", channelId);
         return `⏸️ Paused schedule #${job.id}.`;
       }
       case "resume": {
-        const job = yield* scheduler.setEnabled(id, true, channelId);
+        const job = yield* scheduler.setEnabled(id, true, "/schedule", channelId);
         return `▶️ Resumed schedule #${job.id}: ${scheduleNextRun(job)}.`;
       }
       case "delete": {
-        yield* scheduler.deleteJob(id, channelId);
+        yield* scheduler.deleteJob(id, "/schedule", channelId);
         return `🗑️ Deleted schedule #${id}.`;
       }
       case "run": {

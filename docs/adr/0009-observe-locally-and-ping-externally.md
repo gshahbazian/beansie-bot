@@ -1,6 +1,6 @@
 # 0009. Observe locally and ping externally
 
-Status: Accepted  
+Status: Accepted, amended by [0023](0023-post-schedule-changes-as-alerts.md)  
 Date: 2026-12-10
 
 ## Context

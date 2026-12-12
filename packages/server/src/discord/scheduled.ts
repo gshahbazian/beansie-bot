@@ -56,7 +56,11 @@ const makeScheduledExecutor = Effect.gen(function* () {
     });
   });
 
-  return { fetchChannel: transport.fetchChannel, execute } satisfies SchedulerExecutor;
+  return {
+    fetchChannel: transport.fetchChannel,
+    sendMessage: transport.sendMessage,
+    execute,
+  } satisfies SchedulerExecutor;
 });
 
 export class ScheduledExecutor extends Context.Service<ScheduledExecutor, SchedulerExecutor>()(

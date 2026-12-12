@@ -17,11 +17,13 @@ import {
   Semaphore,
 } from "effect";
 
-import { parseDreamSchedule } from "../config.ts";
+import { postAlert } from "../alerts.ts";
+import { AppConfig, parseDreamSchedule } from "../config.ts";
 import { MAX_MESSAGE_LENGTH, MAX_THREAD_NAME_LENGTH } from "../discord/format.ts";
 import { errorForLog } from "../logging.ts";
 import { BackendRouter } from "../runtime/models.ts";
 import { GatewayDb, ManualClaim, ScheduledClaim } from "../storage/gateway-db.ts";
+import type { AlertSender } from "../alerts.ts";
 import type { DiscordChannel, DiscordError } from "../discord/transport.ts";
 import type { RunOutcome } from "../discord/router.ts";
 import type {
@@ -40,6 +42,14 @@ const ISO_TIMESTAMP =
 const CANONICAL_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 const MAX_OFFSET_HOURS = 14;
 const MINUTES_PER_HOUR = 60;
+const LOCAL_TIME_FORMAT = new Intl.DateTimeFormat("en-US", {
+  year: "numeric",
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+  timeZoneName: "short",
+});
 
 export const PRIVATE_THREAD_SCHEDULES =
   "Schedules cannot be managed from private threads: their prompts would post outside the thread.";
@@ -67,8 +77,20 @@ export interface NewSchedule {
   readonly modelOverride?: string | undefined;
 }
 
+export type ScheduleChangeSource = "schedule_job" | "/schedule" | "HTTP";
+
+type ScheduleChange = "created" | "paused" | "resumed" | "deleted";
+
+const CHANGE_ICONS: Record<ScheduleChange, string> = {
+  created: "🗓️",
+  paused: "⏸️",
+  resumed: "▶️",
+  deleted: "🗑️",
+};
+
 export interface SchedulerExecutor {
   readonly fetchChannel: (channelId: string) => Effect.Effect<DiscordChannel, DiscordError>;
+  readonly sendMessage: AlertSender;
   readonly execute: (
     job: ScheduledJob,
     onTriggerSent: (messageId: string) => Effect.Effect<void, DbError>,
@@ -163,6 +185,23 @@ export const owningChannelId = (channel: DiscordChannel): Result.Result<string, 
   return Result.succeed(channel.parent.id);
 };
 
+const describeTiming = (job: ScheduledJob) => {
+  if (job.scheduleKind === "cron") {
+    return `cron \`${job.cronExpr ?? ""}\``;
+  }
+  if (job.runAt === null) {
+    return "once";
+  }
+  return `once at ${LOCAL_TIME_FORMAT.format(DateTime.toDate(job.runAt))}`;
+};
+
+const scheduleChangeNotice = (
+  change: ScheduleChange,
+  job: ScheduledJob,
+  source: ScheduleChangeSource,
+) =>
+  `${CHANGE_ICONS[change]} Schedule #${job.id} "${job.name}" ${change} via ${source} · <#${job.discordChannelId}> · ${describeTiming(job)}`;
+
 const nextRunAfter = (job: ScheduledJob, now: DateTime.Utc) => {
   if (job.scheduleKind === "once" || job.cronExpr === null) {
     return null;
@@ -183,7 +222,9 @@ const fromDiscord = (channelId: string) => (error: DiscordError) => {
 };
 
 const makeScheduler = Effect.gen(function* () {
+  const { discord } = yield* AppConfig;
   const db = yield* GatewayDb;
+  const scope = yield* Effect.scope;
   const backends = yield* BackendRouter;
   const fibers = yield* FiberSet.make();
   const executorLock = yield* Semaphore.make(1);
@@ -201,6 +242,21 @@ const makeScheduler = Effect.gen(function* () {
   const fetchChannel = Effect.fn("SchedulerService.fetchChannel")(function* (channelId: string) {
     const executor = yield* requireExecutor;
     return yield* executor.fetchChannel(channelId).pipe(Effect.mapError(fromDiscord(channelId)));
+  });
+
+  const announce = Effect.fnUntraced(function* (
+    change: ScheduleChange,
+    job: ScheduledJob,
+    source: ScheduleChangeSource,
+  ) {
+    const executor = yield* Ref.get(executorRef);
+    const content = scheduleChangeNotice(change, job, source);
+    if (Option.isNone(executor)) {
+      return yield* Effect.logInfo(content);
+    }
+    yield* postAlert(discord.alertsChannelId, content, executor.value.sendMessage).pipe(
+      Effect.forkIn(scope),
+    );
   });
 
   const prepareTiming = Effect.fnUntraced(function* (input: NewSchedule, now: DateTime.Utc) {
@@ -272,13 +328,18 @@ const makeScheduler = Effect.gen(function* () {
     } satisfies NewScheduledJob;
   });
 
-  const createJob = Effect.fn("SchedulerService.createJob")(function* (input: NewSchedule) {
+  const createJob = Effect.fn("SchedulerService.createJob")(function* (
+    input: NewSchedule,
+    source: ScheduleChangeSource,
+  ) {
     const job = yield* prepareJob(input, yield* DateTime.now);
     const channel = yield* fetchChannel(input.discordChannelId);
     if (channel.type !== ChannelType.GuildText) {
       return yield* invalid("Schedules can only target text channels.");
     }
-    return yield* db.createScheduledJob(job);
+    const created = yield* db.createScheduledJob(job);
+    yield* announce("created", created, source);
+    return created;
   });
 
   const listJobs = Effect.fn("SchedulerService.listJobs")((channelId?: string) =>
@@ -310,21 +371,37 @@ const makeScheduler = Effect.gen(function* () {
     return job.runAt;
   });
 
+  const pause = Effect.fnUntraced(function* (
+    job: ScheduledJob,
+    source: ScheduleChangeSource,
+    channelId?: string,
+  ) {
+    const paused = yield* db.pauseScheduledJob(job.id, channelId);
+    if (Option.isNone(paused)) {
+      return yield* notFound(job.id);
+    }
+    if (job.enabled) {
+      yield* announce("paused", paused.value, source);
+    }
+    return paused.value;
+  });
+
   const setEnabled = Effect.fn("SchedulerService.setEnabled")(function* (
     id: number,
     enabled: boolean,
+    source: ScheduleChangeSource,
     channelId?: string,
   ) {
     const job = yield* requireJob(id, channelId);
     if (!enabled) {
-      const paused = yield* db.pauseScheduledJob(id, channelId);
-      return Option.isSome(paused) ? paused.value : yield* notFound(id);
+      return yield* pause(job, source, channelId);
     }
     if (job.enabled) {
       return job;
     }
     const resumed = yield* db.resumeScheduledJob(id, yield* resumeAt(job), channelId);
     if (Option.isSome(resumed)) {
+      yield* announce("resumed", resumed.value, source);
       return resumed.value;
     }
     const current = yield* requireJob(id, channelId);
@@ -336,11 +413,14 @@ const makeScheduler = Effect.gen(function* () {
 
   const deleteJob = Effect.fn("SchedulerService.deleteJob")(function* (
     id: number,
+    source: ScheduleChangeSource,
     channelId?: string,
   ) {
+    const job = yield* requireJob(id, channelId);
     if (!(yield* db.deleteScheduledJob(id, channelId))) {
       return yield* notFound(id);
     }
+    yield* announce("deleted", job, source);
   });
 
   const settle = (
@@ -538,15 +618,18 @@ export class SchedulerService extends Context.Service<
   {
     readonly createJob: (
       input: NewSchedule,
+      source: ScheduleChangeSource,
     ) => Effect.Effect<ScheduledJob, ScheduleError | DbError>;
     readonly listJobs: (channelId?: string) => Effect.Effect<ReadonlyArray<ScheduledJob>, DbError>;
     readonly setEnabled: (
       id: number,
       enabled: boolean,
+      source: ScheduleChangeSource,
       channelId?: string,
     ) => Effect.Effect<ScheduledJob, ScheduleError | DbError>;
     readonly deleteJob: (
       id: number,
+      source: ScheduleChangeSource,
       channelId?: string,
     ) => Effect.Effect<void, ScheduleError | DbError>;
     readonly runNow: (id: number) => Effect.Effect<ScheduledJob, ScheduleError | DbError>;

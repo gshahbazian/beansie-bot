@@ -20,7 +20,7 @@ import {
   setupDiscord,
   waitUntil,
 } from "../discord/testing.ts";
-import { DiscordTransport } from "../discord/transport.ts";
+import { DiscordError, DiscordTransport } from "../discord/transport.ts";
 import { BeansieApiLayer } from "../http.ts";
 import type { DreamService } from "../memory/dream.ts";
 import { PiDurableService } from "../runtime/pi-durable.ts";
@@ -138,6 +138,7 @@ describe("SchedulerService", () => {
         const transport = yield* DiscordTransport;
         yield* scheduler.attachExecutor({
           fetchChannel: transport.fetchChannel,
+          sendMessage: transport.sendMessage,
           execute: (job) =>
             Effect.sync(() => started.push(job.id)).pipe(
               Effect.andThen(Deferred.await(gate)),
@@ -443,6 +444,7 @@ describe("SchedulerService", () => {
         yield* recoverTurns;
         yield* scheduler.attachExecutor({
           fetchChannel: transport.fetchChannel,
+          sendMessage: transport.sendMessage,
           execute: (job) =>
             Effect.sync(() => started.push(job.id)).pipe(Effect.as("completed" as const)),
         });
@@ -496,6 +498,92 @@ describe("SchedulerService", () => {
         expect(yield* runCommand(general, "schedule delete", { id: "1" })).toBe(
           "🗑️ Deleted schedule #1.",
         );
+      }).pipe(Effect.scoped, Effect.provide(layer));
+    });
+
+    await runScoped(program);
+  }, 20_000);
+
+  it("posts schedule changes to the alerts channel without failing the change", async () => {
+    const alertsChannelId = "999999999999999999";
+    const program = Effect.gen(function* () {
+      const { discord, faux, layer } = yield* setupDiscord({
+        DISCORD_ALERTS_CHANNEL_ID: alertsChannelId,
+      });
+      const general = discord.addChannel("general");
+
+      yield* Effect.gen(function* () {
+        const scheduler = yield* SchedulerService;
+        const transport = yield* DiscordTransport;
+        const call = yield* serveHttp();
+        const alerts: Array<string> = [];
+        let isAlertsDown = false;
+        let failedAlerts = 0;
+        yield* recoverTurns;
+        yield* scheduler.attachExecutor({
+          fetchChannel: transport.fetchChannel,
+          sendMessage: (channelId, { content }) => {
+            if (isAlertsDown) {
+              failedAlerts += 1;
+              return new DiscordError({
+                operation: "sendMessage",
+                reason: "request_failed",
+                message: "Discord is briefly unreachable",
+              });
+            }
+            return Effect.sync(() => alerts.push(`${channelId} ${content}`));
+          },
+          execute: () => Effect.succeed("completed" as const),
+        });
+        const where = `<#${general.id}> · cron \`0 9 * * 1\``;
+        const expectAlert = (notice: string) =>
+          waitUntil(() => alerts.length > 0).pipe(
+            Effect.map(() => expect(alerts.splice(0)).toEqual([`${alertsChannelId} ${notice}`])),
+          );
+
+        faux.setResponses([
+          callTool({
+            action: "add",
+            name: "weekly",
+            prompt: "Plan the week",
+            scheduleKind: "cron",
+            cronExpr: "0 9 * * 1",
+          }),
+          fauxAssistantMessage("scheduled"),
+        ]);
+        yield* handle(discord.post(general, "schedule weekly planning"));
+        yield* expectAlert(`🗓️ Schedule #1 "weekly" created via schedule_job · ${where}`);
+
+        yield* runCommand(general, "schedule pause", { id: "1" });
+        yield* expectAlert(`⏸️ Schedule #1 "weekly" paused via /schedule · ${where}`);
+
+        isAlertsDown = true;
+        expect(yield* call("PATCH", "/schedules/1", { enabled: true })).toMatchObject({
+          status: 200,
+          json: { enabled: true },
+        });
+        yield* waitUntil(() => failedAlerts === 1);
+        isAlertsDown = false;
+
+        expect((yield* call("DELETE", "/schedules/1")).status).toBe(200);
+        yield* expectAlert(`🗑️ Schedule #1 "weekly" deleted via HTTP · ${where}`);
+
+        const created = yield* call("POST", "/schedules", {
+          channelId: general.id,
+          name: "again",
+          prompt: "Plan the week",
+          scheduleKind: "cron",
+          cronExpr: "0 9 * * 1",
+        });
+        expect(created.status).toBe(201);
+        yield* call("PATCH", "/schedules/2", { enabled: false });
+        yield* call("PATCH", "/schedules/2", { enabled: true });
+        yield* waitUntil(() => alerts.length === 3);
+        expect(alerts).toEqual([
+          `${alertsChannelId} 🗓️ Schedule #2 "again" created via HTTP · ${where}`,
+          `${alertsChannelId} ⏸️ Schedule #2 "again" paused via HTTP · ${where}`,
+          `${alertsChannelId} ▶️ Schedule #2 "again" resumed via HTTP · ${where}`,
+        ]);
       }).pipe(Effect.scoped, Effect.provide(layer));
     });
 

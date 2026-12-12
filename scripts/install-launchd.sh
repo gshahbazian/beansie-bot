@@ -144,5 +144,5 @@ One-time macOS host checklist:
   4. A user LaunchAgent ($DOMAIN) starts at GUI login, which OpenCode Browse's browser
      extension needs. Unattended recovery after a power cut requires Automatic Login (which
      requires FileVault off); with FileVault on, log in manually after an outage.
-  5. Restart after code changes: launchctl kickstart -k $SERVICE
+  5. Deploy, restart, or try a branch with scripts/beansie (deploy, restart, try).
 CHECKLIST

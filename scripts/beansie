@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LABEL="com.beansie-bot.server"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROD_DIR="${BEANSIE_PROD_DIR:-$HOME/.beansie-bot}"
+DOMAIN="gui/$(id -u)"
+SERVICE="$DOMAIN/$LABEL"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOGS_DIR="$HOME/Library/Logs"
+ENTRY="packages/server/src/index.ts"
+MIGRATIONS="packages/server/src/storage/gateway-migrations.ts"
+DURABLE_PACKAGE="packages/server/node_modules/@earendil-works/pi-durable/package.json"
+
+usage() {
+  cat <<USAGE
+Usage: scripts/beansie <command>
+
+Production runs from its own clone of main at $PROD_DIR
+(override with BEANSIE_PROD_DIR), supervised by the $LABEL LaunchAgent.
+
+  setup                 Clone the repo to $PROD_DIR, install dependencies, and
+                        install the LaunchAgent from that clone.
+  deploy                Fast-forward production to origin/main, install
+                        dependencies, and restart it.
+  try [dir] [--copy-data | --shared-data]
+                        Stop production and run a checkout (default: the current
+                        repo) in the foreground. Production starts again when it
+                        exits. If the checkout changes the database schema, pass
+                        --copy-data to run against a throwaway copy of the data
+                        directory, or --shared-data to use the real one anyway.
+                        Uses this shell's CONFIG_PATH and expects an absolute
+                        dataDir.
+  status                Show the LaunchAgent state and /health.
+  logs                  Follow the LaunchAgent's stdout and stderr logs.
+  start | stop | restart
+                        Control the production LaunchAgent.
+USAGE
+}
+
+fail() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+CONFIG_FILE="${CONFIG_PATH:-$HOME/.config/beansie-bot/config.yaml}"
+
+config_value() {
+  local key="$1" fallback="$2" value=""
+  if [ -f "$CONFIG_FILE" ]; then
+    value="$(sed -n "s/^$key:[[:space:]]*\"\{0,1\}\([^\"#[:space:]]*\).*/\1/p" "$CONFIG_FILE" | head -n 1)"
+  fi
+  printf '%s' "${value:-$fallback}"
+}
+
+data_dir() {
+  local dir="${DATA_DIR:-$(config_value dataDir "~/.local/share/beansie-bot")}"
+  printf '%s' "${dir/#\~/$HOME}"
+}
+
+is_loaded() {
+  launchctl print "$SERVICE" >/dev/null 2>&1
+}
+
+start_service() {
+  [ -f "$PLIST" ] || fail "the LaunchAgent is not installed; run scripts/beansie setup"
+  if ! is_loaded; then
+    launchctl bootstrap "$DOMAIN" "$PLIST"
+  fi
+  echo "Production is running."
+}
+
+stop_service() {
+  if is_loaded; then
+    launchctl bootout "$SERVICE"
+    while is_loaded; do
+      sleep 1
+    done
+  fi
+  echo "Production is stopped."
+}
+
+install_deps() {
+  (cd "$1" && pnpm install --frozen-lockfile)
+}
+
+setup() {
+  if [ ! -d "$PROD_DIR/.git" ]; then
+    git clone --branch main "$(git -C "$SCRIPT_DIR" remote get-url origin)" "$PROD_DIR"
+  fi
+  install_deps "$PROD_DIR"
+  "$PROD_DIR/scripts/install-launchd.sh"
+}
+
+deploy() {
+  [ -d "$PROD_DIR/.git" ] || fail "$PROD_DIR is not set up; run scripts/beansie setup"
+  if [ -n "$(git -C "$PROD_DIR" status --porcelain)" ]; then
+    fail "$PROD_DIR has uncommitted changes; commit or discard them first"
+  fi
+  git -C "$PROD_DIR" fetch origin main
+  git -C "$PROD_DIR" checkout -q main
+  git -C "$PROD_DIR" merge --ff-only -q origin/main
+  install_deps "$PROD_DIR"
+  if is_loaded; then
+    launchctl kickstart -k "$SERVICE"
+  else
+    start_service
+  fi
+  echo "Deployed $(git -C "$PROD_DIR" log -1 --format='%h %s')."
+}
+
+was_loaded=false
+scratch=""
+
+restore() {
+  if [ -n "$scratch" ]; then
+    rm -rf "$scratch"
+  fi
+  if "$was_loaded"; then
+    start_service
+  fi
+}
+
+changes_storage() {
+  local dir="$1"
+  if [ ! -d "$PROD_DIR" ]; then
+    return 0
+  fi
+  if ! cmp -s "$dir/$MIGRATIONS" "$PROD_DIR/$MIGRATIONS"; then
+    return 0
+  fi
+  ! cmp -s "$dir/$DURABLE_PACKAGE" "$PROD_DIR/$DURABLE_PACKAGE"
+}
+
+try_checkout() {
+  local dir="" data_mode=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --copy-data | --shared-data)
+        [ -z "$data_mode" ] || [ "$data_mode" = "$1" ] || fail "pass only one of --copy-data and --shared-data"
+        data_mode="$1"
+        ;;
+      -*) fail "unknown option $1" ;;
+      *) dir="$1" ;;
+    esac
+    shift
+  done
+  dir="$(git -C "${dir:-.}" rev-parse --show-toplevel)"
+  [ "$dir" != "$PROD_DIR" ] || fail "that is the production checkout; use deploy or restart"
+  [ -f "$dir/$ENTRY" ] || fail "$dir is not a beansie-bot checkout"
+
+  install_deps "$dir"
+  if [ -z "$data_mode" ] && changes_storage "$dir"; then
+    fail "$dir changes the database schema or pi-durable version, or production is not set up to compare; pass --copy-data or --shared-data"
+  fi
+
+  if is_loaded; then
+    was_loaded=true
+  fi
+  trap restore EXIT
+  trap 'exit 130' INT TERM
+  stop_service
+
+  local overrides=()
+  if [ "$data_mode" = "--copy-data" ]; then
+    scratch="$(mktemp -d "${TMPDIR%/}/beansie-try.XXXXXX")"
+    local source
+    source="$(data_dir)"
+    cp -Rc "$source" "$scratch/data" 2>/dev/null || {
+      rm -rf "$scratch/data"
+      cp -R "$source" "$scratch/data"
+    }
+    overrides+=("DATA_DIR=$scratch/data")
+    echo "Using a copy of the data directory at $scratch/data."
+  fi
+
+  echo "Running $dir ($(git -C "$dir" rev-parse --abbrev-ref HEAD)). Press Ctrl-C to stop."
+  (cd "$dir" && env ${overrides[@]+"${overrides[@]}"} node --import tsx "$ENTRY")
+}
+
+status() {
+  if is_loaded; then
+    launchctl print "$SERVICE" | grep -E '^[[:space:]]*(state|pid|last exit code) =' || true
+  else
+    echo "Production is not loaded."
+  fi
+  if [ -d "$PROD_DIR/.git" ]; then
+    echo "Checkout: $PROD_DIR at $(git -C "$PROD_DIR" log -1 --format='%h %s')"
+  fi
+  local port
+  port="$(config_value port 4242)"
+  curl -s --max-time 3 "http://127.0.0.1:${PORT:-$port}/health" || echo "No /health response on port ${PORT:-$port}."
+  echo
+}
+
+command="${1:-}"
+[ "$#" -eq 0 ] || shift
+case "$command" in
+  setup) setup ;;
+  deploy) deploy ;;
+  try) try_checkout "$@" ;;
+  status) status ;;
+  logs) tail -n 50 -F "$LOGS_DIR/beansie-bot.stdout.log" "$LOGS_DIR/beansie-bot.stderr.log" ;;
+  start) start_service ;;
+  stop) stop_service ;;
+  restart)
+    is_loaded || fail "production is not running; use start"
+    launchctl kickstart -k "$SERVICE"
+    ;;
+  -h | --help | "") usage ;;
+  *)
+    usage >&2
+    exit 64
+    ;;
+esac

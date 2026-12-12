@@ -13,6 +13,7 @@ Guidance for coding agents working in `beansie-bot`.
 
 - This project does not use pull requests. Never open one or offer to.
 - Land work directly on `main`: rebase any feature branch onto `main`, fast-forward `main`, and push `main`. Commit or push only when asked.
+- Production runs from a separate clone at `~/.beansie-bot`. After pushing, `scripts/beansie deploy` updates and restarts it, but only when asked. Use `scripts/beansie try` to run a branch in place of production.
 
 ## Architecture decisions
 

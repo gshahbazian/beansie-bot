@@ -1,6 +1,6 @@
 # 0016. Supervise the server with a user LaunchAgent
 
-Status: Accepted  
+Status: Accepted, amended by [0018](0018-run-production-from-its-own-checkout.md)  
 Date: 2026-12-10
 
 ## Context

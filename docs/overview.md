@@ -114,14 +114,19 @@ pnpm dev
 
 Check health from another shell with `curl http://127.0.0.1:4242/health`. Use `pnpm start` to run without a file watcher.
 
-On the Mac mini, install the user LaunchAgent after installing dependencies and setting up config and model credentials. `launchd` starts Node directly with a stable path and does not load shell profiles. The installer passes through `CONFIG_PATH` and `OTEL_*` values when present.
+On the Mac mini, production runs from its own clone of `main` at `~/.beansie-bot`, not from your development checkout. Set up config and model credentials first, then run `setup`. It clones the repo, installs dependencies, and installs the user LaunchAgent from that clone. `launchd` starts Node directly with a stable path and does not load shell profiles. The installer passes through `CONFIG_PATH` and `OTEL_*` values when present.
 
 ```sh
-./scripts/install-launchd.sh --dry-run
-./scripts/install-launchd.sh
+./scripts/beansie setup
+./scripts/beansie deploy                # fast-forward production to origin/main and restart
+./scripts/beansie try                   # stop production, run this checkout, restore on Ctrl-C
+./scripts/beansie try --copy-data       # same, against a throwaway copy of dataDir
+./scripts/beansie status                # launchd state, deployed commit, and /health
+./scripts/beansie logs                  # follow the LaunchAgent logs
+./scripts/beansie restart               # also start and stop
 ```
 
-Restart with `launchctl kickstart -k "gui/$(id -u)/com.beansie-bot.server"`. Stop and remove the agent with `./scripts/install-launchd.sh --uninstall`.
+`try` refuses to share the real data directory with a checkout whose `gateway.db` migrations or `pi-durable` version differ from production's, because `main` cannot read a database a newer schema has upgraded. `deploy` refuses to run if the production clone has uncommitted changes. Stop and remove the agent with `./scripts/install-launchd.sh --uninstall`.
 
 The CLI providers leave saved Agy conversations under `~/.gemini/antigravity-cli`. Run `./scripts/clean-cruft.sh` to delete the ones beansie recorded, or add `--dry-run` to preview.
 

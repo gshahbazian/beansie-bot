@@ -5,6 +5,7 @@ import { PiDurableError, TurnEvent } from "../runtime/pi-durable.ts";
 import type { TurnImage } from "../runtime/pi-durable.ts";
 import {
   appendNotice,
+  completedBlocks,
   formatErrorNotice,
   formatPreview,
   formatReply,
@@ -17,7 +18,7 @@ import type { TranscriptError } from "../storage/transcripts.ts";
 import type { ReplyPart } from "./format.ts";
 import type { OutboundMessage, SentMessage } from "./transport.ts";
 
-const EDIT_INTERVAL = "800 millis";
+const MIN_EDIT_INTERVAL = "800 millis";
 const TYPING_INTERVAL = "8 seconds";
 const DELIVERY_RETRIES = 10;
 const DELIVERY_BACKOFF = Schedule.min([
@@ -120,6 +121,7 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
   const replyId = yield* Ref.make(turn.replyMessageId);
   const preview = yield* Ref.make<Preview>({ text: "", replaceNext: false });
   const previewChanged = yield* Latch.make();
+  const shownPreview = yield* Ref.make("");
   const hasUsedTools = yield* Ref.make(false);
   const images = yield* Ref.make<ReadonlyArray<TurnImage>>([]);
 
@@ -149,16 +151,22 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
     yield* previewChanged.await;
     yield* previewChanged.close;
     const { text } = yield* Ref.get(preview);
-    if (text.trim() !== "" && !mayBecomeSilentReply(text)) {
-      yield* writeReply({ content: formatPreview(text) });
+    if (mayBecomeSilentReply(text)) {
+      return;
     }
+    const content = formatPreview(completedBlocks(text));
+    if (content === "" || content === (yield* Ref.get(shownPreview))) {
+      return;
+    }
+    yield* writeReply({ content });
+    yield* Ref.set(shownPreview, content);
   }).pipe(
     Effect.catch((error) =>
       Effect.logWarning("Could not update the reply preview", errorForLog(error)).pipe(
         Effect.andThen(previewChanged.open),
       ),
     ),
-    Effect.andThen(Effect.sleep(EDIT_INTERVAL)),
+    Effect.andThen(Effect.sleep(MIN_EDIT_INTERVAL)),
     Effect.forever,
   );
 

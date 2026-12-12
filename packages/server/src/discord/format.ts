@@ -188,7 +188,35 @@ export const formatPreview = (text: string) => {
   if (text.length <= MAX_PREVIEW_LENGTH) {
     return text;
   }
-  return `${truncate(text, MAX_PREVIEW_LENGTH - PREVIEW_SUFFIX.length)}${PREVIEW_SUFFIX}`;
+  const head = completedBlocks(text.slice(0, MAX_PREVIEW_LENGTH - PREVIEW_SUFFIX.length));
+  if (head === "") {
+    return "";
+  }
+  return `${head}${PREVIEW_SUFFIX}`;
+};
+
+export const completedBlocks = (text: string) => {
+  const lines = text.split("\n").slice(0, -1);
+  let fence: Fence | undefined;
+  let boundary = 0;
+  let start = 0;
+  for (const line of lines) {
+    const end = start + line.length + 1;
+    if (fence !== undefined) {
+      if (closesFence(line, fence)) {
+        fence = undefined;
+        boundary = end;
+      }
+      start = end;
+      continue;
+    }
+    fence = openingFence(line, start);
+    if (fence !== undefined || line.trim() === "") {
+      boundary = start;
+    }
+    start = end;
+  }
+  return text.slice(0, boundary).trimEnd();
 };
 
 export const appendNotice = (preview: string, notice: string) => {

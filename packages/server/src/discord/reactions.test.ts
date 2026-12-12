@@ -80,9 +80,12 @@ describe("reaction turns", () => {
       const general = discord.addChannel("general");
       faux.setResponses([
         echoPrompts,
-        fauxAssistantMessage([fauxText("Let me look."), fauxToolCall("bash", { command: "pwd" })], {
-          stopReason: "toolUse",
-        }),
+        fauxAssistantMessage(
+          [fauxText("Let me look.\n\n"), fauxToolCall("bash", { command: "pwd" })],
+          {
+            stopReason: "toolUse",
+          },
+        ),
         fauxAssistantMessage("NO_REPLY"),
         fauxAssistantMessage([fauxText("NO_REPLY"), fauxToolCall("bash", { command: "pwd" })], {
           stopReason: "toolUse",

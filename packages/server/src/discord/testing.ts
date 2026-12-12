@@ -421,8 +421,14 @@ export const echoPrompts: FauxResponseFactory = ({ messages }, _options, _state,
   return fauxAssistantMessage(`${model.id} heard [${prompts.join(" | ")}]`);
 };
 
+const PARAGRAPH = "word ".repeat(40).trim();
+
 export const longAnswer = (length: number) =>
-  fauxAssistantMessage("word ".repeat(length / 5).trim());
+  fauxAssistantMessage(
+    Array.from({ length: Math.ceil(length / (PARAGRAPH.length + 2)) }, () => PARAGRAPH).join(
+      "\n\n",
+    ),
+  );
 
 export const handle = (message: InboundMessage) =>
   Effect.flatMap(DiscordRouter, (router) => router.handleMessage(message));

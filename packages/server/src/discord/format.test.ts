@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { formatReply, splitDiscordMessage } from "./format.ts";
+import { completedBlocks, formatPreview, formatReply, splitDiscordMessage } from "./format.ts";
 
 const MAX_LENGTH = 2000;
 
@@ -10,6 +10,27 @@ const codeLines = (label: string, count: number) =>
 const isBalanced = (chunk: string, marker: string) => chunk.split(marker).length % 2 === 1;
 
 describe("Discord reply formatting", () => {
+  it("previews only completed blocks and never inside an open code fence", () => {
+    expect(completedBlocks("First paragraph.\n\nSecond is still being wri")).toBe(
+      "First paragraph.",
+    );
+    expect(completedBlocks("A full line\nand a partial")).toBe("");
+    expect(completedBlocks("Intro\n\n- one\n- two\n\n```ts\nconst a = 1;\n\nconst b")).toBe(
+      "Intro\n\n- one\n- two",
+    );
+    expect(completedBlocks("Intro\n\n```ts\nconst a = 1;\n\n```\nAfter the fen")).toBe(
+      "Intro\n\n```ts\nconst a = 1;\n\n```",
+    );
+  });
+
+  it("keeps oversized previews to whole blocks", () => {
+    const longParagraph = `${"word ".repeat(420).trim()}.`;
+    expect(formatPreview(`Intro.\n\n${longParagraph}`)).toBe("Intro.\n...");
+    expect(formatPreview(longParagraph)).toBe("");
+    const longFence = ["```ts", ...codeLines("ts", 60), "```"].join("\n");
+    expect(formatPreview(`Intro.\n\n${longFence}`)).toBe("Intro.\n...");
+  });
+
   it("splits prose and fenced code into balanced chunks without losing content", () => {
     const paragraph = `${"word ".repeat(150).trim()}.`;
     const typescript = codeLines("ts", 60);

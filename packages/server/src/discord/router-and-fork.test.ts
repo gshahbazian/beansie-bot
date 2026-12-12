@@ -98,6 +98,10 @@ describe("DiscordRouter", () => {
         const edits = chunks[0]?.edits ?? [];
         expect(edits.length).toBeGreaterThan(1);
         expect(edits.length).toBeLessThan(8);
+        const previews = edits
+          .slice(0, -1)
+          .flatMap((edit) => edit.replace(/\n\.{3}$/u, "").split("\n\n"));
+        expect(new Set(previews)).toEqual(new Set(["word ".repeat(40).trim()]));
         const chunkRecords = yield* Effect.forEach(chunks, ({ id }) => getRecord(id));
         expect(chunkRecords.map((record) => record?.contentText)).toEqual(
           chunks.map(({ content }) => content),

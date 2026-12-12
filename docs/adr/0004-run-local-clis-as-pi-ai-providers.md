@@ -1,6 +1,6 @@
 # 0004. Run local CLIs as pi-ai providers
 
-Status: Accepted  
+Status: Accepted, amended by [0017](0017-run-antigravity-over-acp.md)  
 Date: 2026-12-08
 
 ## Context

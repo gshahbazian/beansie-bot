@@ -4,6 +4,7 @@ import { Option, Schema } from "effect";
 import {
   CliEvent,
   createCliProvider,
+  oneShotConversation,
   modelArgs,
   OptionalCount,
   OptionalText,
@@ -138,14 +139,24 @@ const invocation = (request: AuthorizedCliRequest, mcp: McpTurnHandle | undefine
   }
   if (!request.toolsEnabled) {
     args.push("-s", "read-only");
-    return { args: [...args, "-"], stdin: withSystemBlock(request) };
+    return {
+      args: [...args, "-"],
+      conversation: oneShotConversation(withSystemBlock(request), parseLine),
+    };
   }
   args.push("--dangerously-bypass-approvals-and-sandbox");
   if (mcp === undefined) {
-    return { args: [...args, "-"], stdin: withSystemBlock(request) };
+    return {
+      args: [...args, "-"],
+      conversation: oneShotConversation(withSystemBlock(request), parseLine),
+    };
   }
   args.push("-c", mcpServerConfig(mcp.url));
-  return { args: [...args, "-"], stdin: withSystemBlock(request), env: { ...mcp.env } };
+  return {
+    args: [...args, "-"],
+    conversation: oneShotConversation(withSystemBlock(request), parseLine),
+    env: { ...mcp.env },
+  };
 };
 
 const adapter: CliAdapter = {
@@ -157,7 +168,6 @@ const adapter: CliAdapter = {
   ],
   supportsMcp: true,
   invocation,
-  parseLine,
 };
 
 export const codexCliProvider = (options: CliProviderOptions) =>

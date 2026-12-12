@@ -8,7 +8,7 @@ import {
   lazyStream,
 } from "@earendil-works/pi-ai";
 import { estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
-import { Cause, Data, Effect, Exit, Fiber, Match, Option, Schema, Stream } from "effect";
+import { Cause, Data, Effect, Exit, Fiber, Match, Option, Queue, Schema, Stream } from "effect";
 import { ChildProcess } from "effect/process";
 import type {
   Api,
@@ -82,11 +82,32 @@ const consumeAuthorization = (payload: unknown) => {
 export const OptionalText = Schema.optional(Schema.NullOr(Schema.String));
 export const OptionalCount = Schema.optional(Schema.NullOr(Schema.Number));
 
+export interface CliExchange {
+  readonly events: ReadonlyArray<CliEvent>;
+  readonly replies: ReadonlyArray<string>;
+  readonly isComplete: boolean;
+}
+
+export interface CliConversation {
+  readonly opening: string;
+  readonly isInteractive: boolean;
+  readonly receive: (line: string) => CliExchange;
+}
+
 export interface CliInvocation {
   readonly args: ReadonlyArray<string>;
-  readonly stdin: string;
+  readonly conversation: CliConversation;
   readonly env?: Readonly<Record<string, string | Redacted.Redacted<string>>>;
 }
+
+export const oneShotConversation = (
+  stdin: string,
+  parseLine: (line: string) => ReadonlyArray<CliEvent>,
+): CliConversation => ({
+  opening: stdin,
+  isInteractive: false,
+  receive: (line) => ({ events: parseLine(line), replies: [], isComplete: false }),
+});
 
 export interface CliUsage {
   readonly input: number;
@@ -106,6 +127,7 @@ export type CliEvent = Data.TaggedEnum<{
     readonly detail: string;
   };
   readonly UsageReported: { readonly usage: CliUsage };
+  readonly SessionStarted: { readonly sessionId: string };
   readonly Finished: { readonly reason: "stop" | "length"; readonly text: string };
   readonly Failed: { readonly message: string };
 }>;
@@ -121,7 +143,6 @@ export interface CliAdapter {
     request: AuthorizedCliRequest,
     mcp: McpTurnHandle | undefined,
   ) => CliInvocation;
-  readonly parseLine: (line: string) => ReadonlyArray<CliEvent>;
 }
 
 type CliRunFork = (
@@ -134,6 +155,7 @@ export interface CliProviderOptions {
   readonly defaultCwd: string;
   readonly runFork: CliRunFork;
   readonly onToolUse: (status: CliToolStatus) => void;
+  readonly recordSession?: (sessionId: string) => Effect.Effect<void>;
 }
 
 class CliProcessError extends Data.TaggedError("CliProcessError")<{
@@ -388,6 +410,7 @@ class MessageWriter {
       UsageReported: ({ usage }) => {
         Object.assign(this.#message.usage, usage);
       },
+      SessionStarted: () => undefined,
       Finished: (outcome) => {
         this.#outcome = outcome;
       },
@@ -580,10 +603,15 @@ const runCli = Effect.fnUntraced(function* (
   if (mcp !== undefined) {
     onMcp(mcp);
   }
-  const { args, stdin, env = {} } = adapter.invocation(request, mcp);
+  const { args, conversation, env = {} } = adapter.invocation(request, mcp);
+  const input = yield* Queue.unbounded<string, Cause.Done>();
+  Queue.offerUnsafe(input, conversation.opening);
+  if (!conversation.isInteractive) {
+    Queue.endUnsafe(input);
+  }
   const child = yield* ChildProcess.make(binary, args, {
     cwd: request.cwd,
-    stdin: Stream.make(new TextEncoder().encode(stdin)),
+    stdin: Stream.fromQueue(input).pipe(Stream.encodeText),
     env,
     extendEnv: true,
     forceKillAfter: KILL_GRACE,
@@ -610,7 +638,14 @@ const runCli = Effect.fnUntraced(function* (
     Stream.interruptWhen(child.exitStatus.pipe(Effect.andThen(Effect.sleep(OUTPUT_DRAIN_GRACE)))),
     Stream.runForEach((line) =>
       Effect.sync(() => {
-        for (const event of adapter.parseLine(line)) {
+        const { events, replies, isComplete } = conversation.receive(line);
+        for (const reply of replies) {
+          Queue.offerUnsafe(input, reply);
+        }
+        if (isComplete) {
+          Queue.endUnsafe(input);
+        }
+        for (const event of events) {
           if (CliEvent.$is("Finished")(event)) {
             sawFinished = true;
           }
@@ -645,7 +680,7 @@ const runCli = Effect.fnUntraced(function* (
 }, Effect.scoped);
 
 export const createCliProvider = (adapter: CliAdapter, options: CliProviderOptions): Provider => {
-  const { binary, defaultCwd, runFork, onToolUse } = options;
+  const { binary, defaultCwd, runFork, onToolUse, recordSession } = options;
 
   const createToolReporter = (request: AuthorizedCliRequest) => {
     const invocationId = randomUUID();
@@ -712,6 +747,9 @@ export const createCliProvider = (adapter: CliAdapter, options: CliProviderOptio
         if (CliEvent.$is("ToolUse")(event)) {
           toolNames.add(event.name);
           reportToolUse(event);
+        }
+        if (CliEvent.$is("SessionStarted")(event) && recordSession !== undefined) {
+          runFork(recordSession(event.sessionId));
         }
       }).pipe(
         Effect.catchTag("PlatformError", () =>

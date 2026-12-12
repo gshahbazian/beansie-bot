@@ -4,6 +4,7 @@ import { Option, Schema } from "effect";
 import {
   CliEvent,
   createCliProvider,
+  oneShotConversation,
   modelArgs,
   OptionalCount,
   OptionalText,
@@ -171,15 +172,15 @@ const invocation = (request: AuthorizedCliRequest, mcp: McpTurnHandle | undefine
   }
   if (!request.toolsEnabled) {
     args.push("--tools", "", "--strict-mcp-config");
-    return { args, stdin: request.prompt };
+    return { args, conversation: oneShotConversation(request.prompt, parseLine) };
   }
   if (mcp === undefined) {
     args.push("--dangerously-skip-permissions");
-    return { args, stdin: request.prompt };
+    return { args, conversation: oneShotConversation(request.prompt, parseLine) };
   }
   args.push("--mcp-config", mcpConfig(mcp.url), "--dangerously-skip-permissions");
   const env = { ...mcp.env, MCP_TOOL_TIMEOUT: MCP_TOOL_TIMEOUT_MS };
-  return { args, stdin: request.prompt, env };
+  return { args, conversation: oneShotConversation(request.prompt, parseLine), env };
 };
 
 const adapter: CliAdapter = {
@@ -195,7 +196,6 @@ const adapter: CliAdapter = {
   ],
   supportsMcp: true,
   invocation,
-  parseLine,
 };
 
 export const claudeCliProvider = (options: CliProviderOptions) =>

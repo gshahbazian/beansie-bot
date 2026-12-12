@@ -80,24 +80,49 @@ const CODEX_OUTPUT = [
   },
 ];
 
-const AGY_OUTPUT = [
-  {
-    event: "step_update",
-    step_update: { step_type: "agent_response", state: "ACTIVE", thought_delta: "hmm" },
-  },
-  {
-    event: "step_update",
-    step_update: { step_type: "agent_response", state: "DONE", text_delta: "Hello" },
-  },
-  {
-    event: "result",
-    result: {
-      status: "SUCCESS",
-      response: "Hello",
-      usage: { output_tokens: 5, thinking_tokens: 1, cache_read_tokens: 3, total_tokens: 18 },
-    },
-  },
-];
+const mockAcpAgent = `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+
+const dir = dirname(process.argv[1]);
+const received = [];
+let promptId;
+const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+const update = (change) => send({ method: "session/update", params: { sessionId: "s1", update: change } });
+const results = {
+  initialize: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } },
+  "session/new": { sessionId: "s1" },
+};
+
+createInterface({ input: process.stdin })
+  .on("line", (line) => {
+    const message = JSON.parse(line);
+    received.push(message);
+    if (message.method === "session/prompt") {
+      promptId = message.id;
+      update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "hmm" } });
+      update({ sessionUpdate: "tool_call", toolCallId: "c1", name: "call_mcp_tool", status: "pending" });
+      const options = [{ optionId: "yes", kind: "allow_once" }, { optionId: "no", kind: "reject_once" }];
+      send({ id: "p1", method: "session/request_permission", params: { sessionId: "s1", options } });
+    } else if (message.method !== undefined) {
+      send({ id: message.id, result: results[message.method] ?? {} });
+    } else if (message.id === "p1") {
+      update({ sessionUpdate: "tool_call_update", toolCallId: "c1", name: "call_mcp_tool", status: "completed" });
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hel" }, messageId: "m1" });
+      update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "lo" }, messageId: "m1" });
+      const usage = { inputTokens: 10, outputTokens: 5, cachedReadTokens: 3 };
+      send({ id: promptId, result: { stopReason: "end_turn", usage } });
+    }
+  })
+  .on("close", () => {
+    writeFileSync(join(dir, "call.json"), JSON.stringify({ args: process.argv.slice(2), received }));
+  });
+`;
+
+const AcpCallRecord = Schema.fromJsonString(
+  Schema.Struct({ args: Schema.Array(Schema.String), received: Schema.Array(Schema.Unknown) }),
+);
 
 const CLAUDE_PREAMBLE = {
   type: "stream_event",
@@ -145,15 +170,18 @@ const withMockCli = <A, E>(
   use: (mock: {
     readonly provider: Provider;
     readonly readCall: Effect.Effect<typeof CallRecord.Type, unknown>;
+    readonly readRaw: Effect.Effect<string, unknown>;
+    readonly sessions: ReadonlyArray<string>;
   }) => Effect.Effect<A, E>,
   exitCode = 0,
+  script = mockCli(exitCode),
 ) =>
   Effect.runPromise(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const dir = yield* fs.makeTempDirectoryScoped();
       const binary = `${dir}/mock-cli.mjs`;
-      yield* fs.writeFileString(binary, mockCli(exitCode));
+      yield* fs.writeFileString(binary, script);
       yield* fs.chmod(binary, 0o755);
       yield* fs.writeFileString(
         `${dir}/output.ndjson`,
@@ -165,12 +193,21 @@ const withMockCli = <A, E>(
         void,
         Error
       >();
-      const readCall = fs
-        .readFileString(`${dir}/call.json`)
-        .pipe(Effect.flatMap(Schema.decodeUnknownEffect(CallRecord)));
+      const readRaw = fs.readFileString(`${dir}/call.json`);
+      const readCall = readRaw.pipe(Effect.flatMap(Schema.decodeUnknownEffect(CallRecord)));
+      const sessions: Array<string> = [];
+      const recordSession = (sessionId: string) => Effect.sync(() => sessions.push(sessionId));
       return yield* use({
-        provider: createCli({ binary, defaultCwd: dir, runFork, onToolUse: () => {} }),
+        provider: createCli({
+          binary,
+          defaultCwd: dir,
+          runFork,
+          onToolUse: () => {},
+          recordSession,
+        }),
         readCall,
+        readRaw,
+        sessions,
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -241,7 +278,6 @@ describe("CLI providers", () => {
   it.each([
     ["claude", claudeCliProvider, CLAUDE_OUTPUT],
     ["codex", codexCliProvider, CODEX_OUTPUT],
-    ["agy", agyCliProvider, AGY_OUTPUT],
   ])("streams a forked transcript through %s", async (_name, createCli, output) => {
     await withMockCli(createCli, output, ({ provider, readCall }) =>
       Effect.gen(function* () {
@@ -304,7 +340,6 @@ describe("CLI providers", () => {
       "-c",
       `mcp_servers.beansie={url="${MCP_URL}",bearer_token_env_var="BEANSIE_MCP_TOKEN",tool_timeout_sec=310}`,
     ],
-    ["agy", agyCliProvider, undefined, undefined],
   ])(
     "injects the beansie MCP server only into tool-enabled %s turns via env",
     async (_name, createCli, flag, config) => {
@@ -320,11 +355,6 @@ describe("CLI providers", () => {
 
             yield* run(toolContext);
             const call = yield* readCall;
-            if (flag === undefined) {
-              expect(acquired).toEqual([]);
-              expect(call.env).not.toHaveProperty("BEANSIE_MCP_TOKEN");
-              return;
-            }
             expect(call.args.slice(call.args.indexOf(flag), call.args.indexOf(flag) + 2)).toEqual([
               flag,
               config,
@@ -349,6 +379,61 @@ describe("CLI providers", () => {
       );
     },
   );
+
+  it("runs an agy turn over ACP with the beansie MCP server attached", async () => {
+    await withMockCli(
+      agyCliProvider,
+      [],
+      ({ provider, readRaw, sessions }) =>
+        Effect.gen(function* () {
+          const onPayload = authorizeWithMcp([]);
+          const message = yield* Effect.promise(() =>
+            startStream(provider, toolContext, { onPayload }).result(),
+          );
+
+          expect(message).toMatchObject({
+            stopReason: "stop",
+            content: [
+              { type: "thinking", thinking: "hmm" },
+              { type: "text", text: "Hello" },
+            ],
+            usage: { input: 10, output: 5, cacheRead: 3 },
+          });
+          expect(sessions).toEqual(["s1"]);
+
+          const raw = yield* readRaw;
+          const call = yield* Schema.decodeUnknownEffect(AcpCallRecord)(raw);
+          expect(call.args).toEqual(["acp", "--dangerously-skip-permissions"]);
+          expect(call.args.join(" ")).not.toContain(MCP_TOKEN);
+          expect(call.received).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                method: "session/new",
+                params: expect.objectContaining({
+                  mcpServers: [
+                    {
+                      type: "http",
+                      name: "beansie",
+                      url: MCP_URL,
+                      headers: [{ name: "Authorization", value: `Bearer ${MCP_TOKEN}` }],
+                    },
+                  ],
+                }),
+              }),
+              expect.objectContaining({ method: "session/set_mode" }),
+              {
+                jsonrpc: "2.0",
+                id: "p1",
+                result: { outcome: { outcome: "selected", optionId: "yes" } },
+              },
+            ]),
+          );
+          expect(raw).toContain("Be brief.");
+        }),
+      0,
+      mockAcpAgent,
+    );
+  });
 
   it("kills descendants that ignore SIGTERM and outlive the CLI on abort", async () => {
     await withMockCli(claudeCliProvider, [], ({ provider, readCall }) =>
@@ -401,15 +486,6 @@ describe("CLI providers", () => {
   });
 
   it("accepts terminal lines that omit optional fields", async () => {
-    const agyError = { event: "result", result: { status: "ERROR", error: "no quota", usage: {} } };
-    const agyErrorStep = {
-      event: "step_update",
-      step_update: { step_index: 1, state: "DONE", step_type: "error_message" },
-    };
-    expect(await finalMessage(agyCliProvider, [agyErrorStep, agyError])).toMatchObject({
-      stopReason: "error",
-      errorMessage: "no quota",
-    });
     expect(await finalMessage(codexCliProvider, [{ type: "turn.completed" }])).toMatchObject({
       stopReason: "stop",
       usage: { input: 0, output: 0 },

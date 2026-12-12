@@ -1,6 +1,6 @@
 # 0007. Bridge harness tools to CLI providers
 
-Status: Accepted  
+Status: Accepted, amended by [0017](0017-run-antigravity-over-acp.md)  
 Date: 2026-12-10
 
 ## Context

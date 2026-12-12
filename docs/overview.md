@@ -6,7 +6,7 @@ Beansie is a single-user assistant that runs as a TypeScript and Effect 4.2 serv
 
 - **Discord** receives messages and slash commands over an outbound Gateway WebSocket. It sends replies, edits, and uploads over Discord's HTTPS API. One configured guild and a user allowlist gate access.
 - **`pi-durable`** owns conversations, forks, queues, and checkpoints. Discord binds channels and threads to sessions. The loopback HTTP API can also create and operate on sessions directly.
-- **`BackendRouter`** selects models from `@earendil-works/pi-ai`, including native API or OAuth providers and local `cli-claude`, `cli-codex`, and `cli-agy` providers. Each CLI turn starts a fresh invocation and receives the conversation from `pi-durable`. Claude and Codex also get a turn-scoped connection to beansie's local `/mcp` bridge.
+- **`BackendRouter`** selects models from `@earendil-works/pi-ai`, including native API or OAuth providers and local `cli-claude`, `cli-codex`, and `cli-agy` providers. Each CLI turn starts a fresh invocation and receives the conversation from `pi-durable`. All three also get a turn-scoped connection to beansie's local `/mcp` bridge. Agy runs over its ACP server so it can receive that connection.
 - **Tools** include local shell and file access, shared memory, and scheduled jobs. T3 Code delegation uses T3's Streamable HTTP MCP server. OpenCode Browse uses a lazily started `browse mcp` process over stdio to drive your logged-in browser. Browse screenshots can be attached to the Discord reply.
 - **Scheduled jobs** belong to a Discord text channel. A local-time cron or one-shot timestamp triggers a full turn, either in a fresh public thread or in the channel's active session. The scheduler coalesces missed ticks and prevents overlapping runs of the same job.
 - **Memory and Dream** share core Markdown files across sessions. The Dream job reads new Discord message records from `message_map`, consolidates them with a native model, commits changes in the memory Git repo, and reports to `#dream-log` when configured. In-process cron defaults to 03:00 local time. `/dream` and the HTTP API also trigger it.
@@ -60,6 +60,7 @@ Paths are relative to `dataDir`, which defaults to `~/.local/share/beansie-bot`.
 | `attachments/`                 | Downloaded Discord attachments.                                                                                 |
 | `artifacts/`                   | Full-resolution Browse screenshots.                                                                             |
 | `credentials.json`             | File-backed `pi-ai` credential store, written with mode `0600`.                                                 |
+| `agy-sessions.log`             | Start time and ID of each Antigravity CLI session, for `scripts/clean-cruft.sh`.                                |
 | `last-connected`               | Last Discord connection watermark for outage reporting.                                                         |
 | `memory/`                      | Local Git repo with `MEMORY.md`, `projects.md`, `environment.md`, `short-term.md`, and reports in `dream-log/`. |
 
@@ -90,7 +91,7 @@ Default address is `http://127.0.0.1:4242`. The server binds only to loopback. T
 | `GET /schedules`, `POST /schedules`                                        | List jobs (optionally by `channelId`) or create a job.                                                                                                                   |
 | `PATCH /schedules/:id`, `DELETE /schedules/:id`, `POST /schedules/:id/run` | Pause or resume via `enabled`, delete, or trigger a job.                                                                                                                 |
 | `GET /dream`, `PATCH /dream/schedule`, `POST /dream`                       | Inspect Dream, persist a schedule override, or trigger consolidation.                                                                                                    |
-| `POST /mcp`                                                                | Stateless Streamable HTTP bridge for Claude and Codex turns with an active bearer token.                                                                                 |
+| `POST /mcp`                                                                | Stateless Streamable HTTP bridge for Claude, Codex, and Agy turns with an active bearer token.                                                                           |
 
 ## Config
 
@@ -121,5 +122,7 @@ On the Mac mini, install the user LaunchAgent after installing dependencies and 
 ```
 
 Restart with `launchctl kickstart -k "gui/$(id -u)/com.beansie-bot.server"`. Stop and remove the agent with `./scripts/install-launchd.sh --uninstall`.
+
+The CLI providers leave saved Agy conversations under `~/.gemini/antigravity-cli`. Run `./scripts/clean-cruft.sh` to delete the ones beansie recorded, or add `--dry-run` to preview.
 
 The LaunchAgent starts at GUI login and writes stdout and stderr to `~/Library/Logs/beansie-bot.*.log`. The installer prints the Mac setup checklist for sleep, Full Disk Access, and login after a reboot. Reinstall after changing the Node path.

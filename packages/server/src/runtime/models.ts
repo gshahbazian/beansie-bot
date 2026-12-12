@@ -1,7 +1,18 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
-import { Array, Config, Context, Effect, FiberSet, Layer, PubSub, Schema } from "effect";
+import {
+  Array,
+  Config,
+  Context,
+  DateTime,
+  Effect,
+  FiberSet,
+  FileSystem,
+  Layer,
+  PubSub,
+  Schema,
+} from "effect";
 import type { Api, Model, MutableModels } from "@earendil-works/pi-ai";
 import type { ChildProcessSpawner } from "effect/process";
 
@@ -14,6 +25,8 @@ import { CliStatusBus } from "./cli-providers/status.ts";
 import { FileCredentialStore } from "./credentials.ts";
 import { HostEnvironment } from "./host-env.ts";
 import type { CliToolStatus } from "./cli-providers/status.ts";
+
+const AGY_SESSION_LOG = "agy-sessions.log";
 
 export class BackendError extends Schema.TaggedError<BackendError>()("BackendError", {
   reason: Schema.Literals(["invalid_model_id", "unknown_model", "catalog_unavailable"]),
@@ -102,6 +115,21 @@ const buildModels = Effect.gen(function* () {
   const { dataDir } = yield* AppConfig;
   const { defaultCwd } = yield* HostEnvironment;
   const statusBus = yield* CliStatusBus;
+  const fs = yield* FileSystem.FileSystem;
+  const agySessionLog = join(dataDir, AGY_SESSION_LOG);
+  const recordAgySession = (sessionId: string) =>
+    DateTime.now.pipe(
+      Effect.flatMap((now) =>
+        fs.writeFileString(
+          agySessionLog,
+          `${Math.floor(DateTime.toEpochMillis(now) / 1000)} ${sessionId}\n`,
+          { flag: "a" },
+        ),
+      ),
+      Effect.catch((error) =>
+        Effect.logWarning("Could not record an Antigravity CLI session", { error: error.message }),
+      ),
+    );
   const onToolUse = (status: CliToolStatus) => {
     PubSub.publishUnsafe(statusBus, status);
   };
@@ -121,7 +149,13 @@ const buildModels = Effect.gen(function* () {
   for (const provider of [
     claudeCliProvider({ binary: binaries.claude, defaultCwd, runFork, onToolUse }),
     codexCliProvider({ binary: binaries.codex, defaultCwd, runFork, onToolUse }),
-    agyCliProvider({ binary: binaries.agy, defaultCwd, runFork, onToolUse }),
+    agyCliProvider({
+      binary: binaries.agy,
+      defaultCwd,
+      runFork,
+      onToolUse,
+      recordSession: recordAgySession,
+    }),
   ]) {
     models.setProvider(provider);
   }

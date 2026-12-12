@@ -9,6 +9,11 @@ Guidance for coding agents working in `beansie-bot`.
 - **Verification:** Run `pnpm check` before finishing any change (`fmt:check`, `lint`, `typecheck`, `test`).
 - Auto-fix formatting and lint issues with `pnpm fmt` and `pnpm lint:fix`.
 
+## Git workflow
+
+- This project does not use pull requests. Never open one or offer to.
+- Land work directly on `main`: rebase any feature branch onto `main`, fast-forward `main`, and push `main`. Commit or push only when asked.
+
 ## Architecture decisions
 
 Read [the overview](docs/overview.md) and [the ADRs](docs/adr/) before changing architecture. Write a new ADR for each new feature. If a change reverses an ADR, write a new ADR and mark the old one superseded by it. Delete any temporary plan doc once the feature lands.

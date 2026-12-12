@@ -191,6 +191,11 @@ const createPassiveNotes = Effect.gen(function* () {
   `;
 });
 
+const dropDefaultProjectPath = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`ALTER TABLE channel_sessions DROP COLUMN default_project_path`;
+});
+
 export const runGatewayMigrations = SqliteMigrator.run({
   loader: SqliteMigrator.fromRecord({
     "0001_create_sessions_and_messages": createSessionsAndMessages,
@@ -200,5 +205,6 @@ export const runGatewayMigrations = SqliteMigrator.run({
     "0005_create_dream_runs": createDreamRuns,
     "0006_create_scheduled_jobs": createScheduledJobs,
     "0007_create_passive_notes": createPassiveNotes,
+    "0008_drop_default_project_path": dropDefaultProjectPath,
   }),
 });

@@ -74,10 +74,10 @@ Key verified runtime details:
   - Wrap `NodeExecutionEnv` (or intercept via `createBashTool({ prepare })`) so every `exec` call sets `inheritEnv: false` and supplies an explicit sanitized `env` copy of `process.env` with `DISCORD_BOT_TOKEN` and LLM API keys removed.
   - Apply the exact same sanitized replacement `env` object to all CLI provider subprocess spawns (`claude`, `codex`, `agy`).
 - **Per-conversation `cwd` across forks, rebindings & restarts:**
-  - Persist `cwd` durably on each conversation's `AgentDoc` (`agent.cwd`, set on `createConversation` from the channel's configured project path or `$HOME`, and inherited/overridable on `fork`). This retains an independent `cwd` per durable `ConversationId` even if a Discord channel is later rebound in `channel_sessions`.
+  - Persist `cwd` durably on each conversation's `AgentDoc` (`agent.cwd`, set on `createConversation`, defaulting to `$HOME`, and inherited/overridable on `fork`). This retains an independent `cwd` per durable `ConversationId` even if a Discord channel is later rebound in `channel_sessions`.
   - Use `HarnessOptions.conversationCreated` (which runs after `ProviderDoc` is initialized and before `options.agent` is applied) **only** to record `providerSessionId -> conversationId` (plus startup hydration before `harness.resume()`). Read the effective `cwd` from the conversation's committed `AgentDoc` (`conversation.agent(ctx)` / `target.cwd`, falling back to `$HOME`) rather than caching `cwd` during `conversationCreated`.
   - Both `HarnessOptions.env(target)` (using `target.cwd` / committed `AgentDoc.cwd`) and CLI providers (resolving `conversationId` from `options.sessionId`, then reading committed `AgentDoc.cwd`) resolve the exact same persisted `cwd`.
-- **Audit logging in Part 2:** Log bash/tool execution summaries cleanly via structured `Effect.logInfo` in Part 2; persistent `tool_audit` SQLite storage lands with its migration when Phase 4 wires full Bash/Browse auditing.
+- **Tool logging:** Log bash/tool execution summaries via structured `Effect.logInfo`. There is no separate audit table or `#audit` channel.
 
 ---
 

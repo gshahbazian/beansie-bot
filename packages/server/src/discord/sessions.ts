@@ -37,7 +37,6 @@ export interface FreshTarget {
 export interface PreparedSession {
   readonly sessionId: string;
   readonly modelOverride: string | null;
-  readonly defaultProjectPath: string | null;
 }
 
 export interface PreparedFork extends PreparedSession {
@@ -129,31 +128,15 @@ const makeChannelSessions = Effect.gen(function* () {
     return { modelId, source: "global default" } as const;
   });
 
-  const projectPathOf = Effect.fnUntraced(function* (channelId: string) {
-    const binding = yield* db.getChannelSession(channelId);
-    return Option.isSome(binding) ? binding.value.defaultProjectPath : null;
-  });
-
-  const inheritProjectPath = Effect.fnUntraced(function* ({ id, parent }: FreshTarget) {
-    if (id !== undefined && Option.isSome(yield* db.getChannelSession(id))) {
-      return yield* projectPathOf(id);
-    }
-    if (parent === null) {
-      return null;
-    }
-    return yield* projectPathOf(parent.id);
-  });
-
   const prepareFresh = Effect.fnUntraced(function* (
     target: FreshTarget,
     modelOverride: string | null,
   ) {
-    const defaultProjectPath = yield* inheritProjectPath(target);
-    const selection = { sessionModelOverride: modelOverride, channelName: modelKey(target) };
-    const sessionId = yield* pi.createSession(
-      defaultProjectPath === null ? selection : { ...selection, cwd: defaultProjectPath },
-    );
-    return { sessionId, modelOverride, defaultProjectPath };
+    const sessionId = yield* pi.createSession({
+      sessionModelOverride: modelOverride,
+      channelName: modelKey(target),
+    });
+    return { sessionId, modelOverride };
   });
 
   const bindFresh = (
@@ -178,7 +161,6 @@ const makeChannelSessions = Effect.gen(function* () {
       source,
       sessionId,
       modelOverride: Option.match(info, { onNone: () => null, onSome: ({ modelId }) => modelId }),
-      defaultProjectPath: yield* projectPathOf(source.discordChannelId),
     };
   });
 

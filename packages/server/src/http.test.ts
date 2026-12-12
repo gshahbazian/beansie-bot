@@ -311,7 +311,6 @@ describe("beansie-bot HTTP API", () => {
         sourceChannelId: null,
         kind: "channel",
         modelOverride: "faux/large",
-        defaultProjectPath: null,
       });
       const isRecorded = (requestId: string) =>
         pi.resumeTurn(sessionId, requestId).pipe(Effect.map(Option.isSome), Effect.scoped);

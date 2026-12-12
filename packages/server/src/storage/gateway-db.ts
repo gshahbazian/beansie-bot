@@ -37,7 +37,6 @@ export const ChannelSession = Schema.Struct({
   sourceChannelId: Schema.NullOr(DiscordId),
   kind: Schema.Literals(["channel", "fork", "fresh", "scheduled", "t3_code"]),
   modelOverride: Schema.NullOr(Schema.String),
-  defaultProjectPath: Schema.NullOr(Schema.String),
   catchupCursorMessageId: Schema.NullOr(DiscordId),
   createdAt: Schema.DateTimeUtcFromString,
 });
@@ -258,8 +257,7 @@ const makeGatewayDb = Effect.gen(function* () {
         fork_entry_id = excluded.fork_entry_id,
         source_channel_id = excluded.source_channel_id,
         kind = excluded.kind,
-        model_override = excluded.model_override,
-        default_project_path = excluded.default_project_path
+        model_override = excluded.model_override
       RETURNING *
     `,
   });

@@ -20,7 +20,6 @@ const channelSession = {
   sourceChannelId: null,
   kind: "channel",
   modelOverride: null,
-  defaultProjectPath: null,
 } as const;
 
 const message = (
@@ -94,6 +93,7 @@ describe("GatewayDb", () => {
         { migrationId: 5 },
         { migrationId: 6 },
         { migrationId: 7 },
+        { migrationId: 8 },
       ],
     });
   });

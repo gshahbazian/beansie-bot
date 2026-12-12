@@ -13,7 +13,7 @@
 | **Package Manager**                     | **`pnpm`** (`12.26.0` installed)                                                                  | `12.26.0`                                               | Strict pnpm workspace (`pnpm-workspace.yaml`) managing root tooling and sub-packages (`packageManager: "pnpm@12.26.0"`).                                                                           |
 | **Linting & Formatting**                | **`oxlint`** + **`@cloudflare/oxlint-config`** + **`@oxlint/plugins`** + **`tsrs`** + **`oxfmt`** | `1.97.0` / `0.2.0` / `1.97.0` / `7.1.0-rc.2` / `0.82.0` | Strict type-aware linting using Cloudflare's Oxlint defaults, vendored Effect rules (`dmmulroy/anti-slop/src/effect`) scoped to Effect sub-packages, and formatting with `oxfmt`.                  |
 | **Application Framework & HTTP Server** | **`effect`** + **`@effect/platform-node`**                                                        | `4.2.1`                                                 | Core concurrency, structured lifecycle (`Layer.scoped`), typed errors, config, `effect/http-api` / `effect/http` server, SSE streaming, cron/schedules, and `effect/process`.                      |
-| **Gateway SQLite Layer**                | **`@effect/sql-sqlite-node`** (`effect/sql`)                                                      | `4.2.1`                                                 | Typed SQLite (WAL) access and migrations for `gateway.db` (Discord bindings, FTS5 history, scheduled jobs, T3 threads, audit logs, dream runs).                                                    |
+| **Gateway SQLite Layer**                | **`@effect/sql-sqlite-node`** (`effect/sql`)                                                      | `4.2.1`                                                 | Typed SQLite (WAL) access and migrations for `gateway.db` (Discord bindings, FTS5 history, scheduled jobs, T3 threads, dream runs).                                                                |
 | **Durable Agent Harness**               | **`@earendil-works/pi-durable`**                                                                  | `1.8.0`                                                 | Crash-safe multi-session conversation runtime on SQLite (`/storage/sqlite/node`), entry-level conversation forking, tool-call checkpointing, `/codemode`, and `/tool-search`.                      |
 | **Unified LLM Providers**               | **`@earendil-works/pi-ai`**                                                                       | `1.8.0`                                                 | Unified streaming & model discovery across Anthropic, OpenAI, Google Gemini, OpenRouter, and custom OpenAI-compatible endpoints (API keys + OAuth) with cross-provider thinking-block translation. |
 | **Discord Client**                      | **`discord.js`**                                                                                  | `14.28.1`                                               | Outbound Gateway WebSocket client, REST message/thread/attachment APIs, slash commands, typing indicators, and reactions.                                                                          |
@@ -91,7 +91,6 @@ flowchart TB
      - `message_map` + `message_fts` (FTS5 virtual table mapping every `discord_message_id` to `(session_id, entry_id)`)
      - `scheduled_jobs` + `scheduled_job_runs` (per-channel timer definitions, `next_run_at`, run history)
      - `t3_threads` (1:1 `t3_thread_id` ↔ `discord_thread_id` bindings)
-     - `tool_audit` (structured execution log of bash, browser, and T3 tool calls)
      - `dream_runs` (nightly consolidation watermarks and git commit SHAs)
 
 3. **`PiDurableService` (`@earendil-works/pi-durable@1.8.0`)**
@@ -134,8 +133,7 @@ flowchart TB
    - Lives directly inside **`packages/server`** (`packages/server/src/runtime/host-env.ts`) and runs directly on this Mac mini inside the `beansie-bot` server process.
    - Installs `pi-durable`'s built-in **`CodingTools`** extension (`bash`, `read`, `write`, `edit`) backed by **`@earendil-works/pi-durable/env/node`**, so `beansie-bot` gets battle-tested shell execution, file editing, and multimodal image reading with native `pi-durable` checkpointing and crash recovery.
    - Decorates the local host environment to add:
-     - **Per-channel working directory:** Defaults `cwd` to the channel's `default_project_path` (or `$HOME`).
-     - **Audit logging:** Records every `bash` command, exit code, duration, and large-output artifact path in `gateway.db`'s `tool_audit` table.
+     - **Working directory:** Defaults `cwd` to `$HOME`.
      - **Secret hygiene:** Strips `beansie-bot`'s own `DISCORD_BOT_TOKEN` and provider API keys from child shell environments while preserving your normal user `PATH`, git/gh auth, and local tools.
      - **Cancellation & timeouts:** Ties subprocess lifecycles to the turn's Effect `Fiber` / `AbortSignal` so `/stop` in Discord kills runaway scripts immediately.
 

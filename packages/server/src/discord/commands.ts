@@ -189,7 +189,7 @@ export const COMMAND_DEFINITIONS = [
         .addStringOption((option) =>
           option
             .setName("project")
-            .setDescription("Project ID, name, or path (defaults to this channel's project)")
+            .setDescription("Project ID, name, or path")
             .setAutocomplete(true),
         )
         .addStringOption((option) =>
@@ -791,19 +791,6 @@ const makeDiscordCommands = Effect.gen(function* () {
     yield* request.editReply(formatDreamReply(result));
   });
 
-  const channelProjectPath = Effect.fnUntraced(function* (channel: DiscordChannel) {
-    for (const channelId of [channel.id, channel.parent?.id]) {
-      if (channelId === undefined) {
-        continue;
-      }
-      const binding = yield* db.getChannelSession(channelId);
-      if (Option.isSome(binding) && binding.value.defaultProjectPath !== null) {
-        return binding.value.defaultProjectPath;
-      }
-    }
-    return null;
-  });
-
   const listAllProjects = Effect.fnUntraced(function* () {
     const projects: Array<T3Project> = [];
     const seen = new Set<number>();
@@ -850,10 +837,7 @@ const makeDiscordCommands = Effect.gen(function* () {
     return match.projectId;
   });
 
-  const resolveProjectId = Effect.fnUntraced(function* (
-    request: CommandRequest,
-    channel: DiscordChannel,
-  ) {
+  const resolveProjectId = Effect.fnUntraced(function* (request: CommandRequest) {
     const project = optionalOption(request, "project");
     if (project !== undefined) {
       return yield* findProject(project);
@@ -861,13 +845,9 @@ const makeDiscordCommands = Effect.gen(function* () {
     if (request.getBooleanOption("scratch") === true) {
       return undefined;
     }
-    const defaultPath = yield* channelProjectPath(channel);
-    if (defaultPath === null) {
-      return yield* new RequestRejected({
-        message: "Pass a project (see /t3 projects), or scratch:True for a project-free thread.",
-      });
-    }
-    return yield* findProject(defaultPath);
+    return yield* new RequestRejected({
+      message: "Pass a project (see /t3 projects), or scratch:True for a project-free thread.",
+    });
   });
 
   const noteT3Launch = (
@@ -903,7 +883,7 @@ const makeDiscordCommands = Effect.gen(function* () {
       return yield* new RequestRejected({ message: conflict });
     }
     const launched = yield* t3.launchThread({
-      projectId: yield* resolveProjectId(request, channel),
+      projectId: yield* resolveProjectId(request),
       scratch,
       title,
       message,

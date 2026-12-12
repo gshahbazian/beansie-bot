@@ -107,11 +107,9 @@ beansie-bot (Private Discord Server - only you + beansie-bot)
 │   └── #ops              # Machine tasks, automations
 ├── CODING
 │   ├── #coding           # T3 Code orchestration hub (1 thread per coding task)
-│   └── #proj-<name>      # Per-repo channels with default project path & model
 └── SYSTEM
     ├── #alerts           # Restarts, dropped connections, missed dream jobs
-    ├── #dream-log        # Nightly dream job summaries + memory git diffs
-    └── #audit            # Concise feed of shell/browser tool executions
+    └── #dream-log        # Nightly dream job summaries + memory git diffs
 ```
 
 ### 4.3 `pi-durable` Channels & Message-Level Thread Forking
@@ -199,12 +197,11 @@ All storage paths are configurable via env/config.
 
 ### 6.2 `gateway.db` Tables
 
-- **`channel_sessions`**: `discord_channel_id` (PK), `session_id`, `parent_channel_id`, `parent_session_id`, `fork_entry_id`, `kind` (`channel` | `fork` | `fresh` | `scheduled` | `t3_code`), `model_override`, `default_project_path`, `created_at`.
+- **`channel_sessions`**: `discord_channel_id` (PK), `session_id`, `parent_channel_id`, `parent_session_id`, `fork_entry_id`, `kind` (`channel` | `fork` | `fresh` | `scheduled` | `t3_code`), `model_override`, `created_at`.
 - **`message_map`**: `discord_message_id` (PK), `discord_channel_id`, `session_id`, `entry_id`, `role`, `content_text`, `created_at` - indexed by **`message_fts` (FTS5)** for cross-channel history search.
 - **`scheduled_jobs`**: `id` (PK), `discord_channel_id`, `name`, `prompt`, `schedule_kind` (`cron` | `interval` | `once`), `cron_expr`, `interval_ms`, `run_at`, `timezone`, `thread_mode` (`new_thread` | `dedicated_thread` | `channel`), `fresh_session` (bool), `dedicated_thread_id`, `model_override`, `enabled` (bool), `misfire_policy` (`run_once` | `skip`), `next_run_at`, `last_run_at`, `last_status`, `created_at`, `updated_at`.
 - **`scheduled_job_runs`**: `id` (PK), `job_id`, `session_id`, `discord_thread_id`, `started_at`, `finished_at`, `status` (`running` | `completed` | `failed`), `error`.
 - **`t3_threads`**: `t3_thread_id` (PK), `discord_thread_id` (UNIQUE), `project_path`, `title`, `branch`, `link`, `status` (`running` | `waiting` | `completed` | `failed`), `last_seen_message_id`, `created_at`, `updated_at`.
-- **`tool_audit`**: `id`, `session_id`, `discord_channel_id`, `tool_name`, `args_json`, `result_summary`, `artifact_path`, `duration_ms`, `ok`, `created_at`.
 - **`dream_runs`**: `id`, `started_at`, `finished_at`, `watermark_timestamp`, `git_commit_sha`, `summary`, `status`.
 
 ### 6.3 Local HTTP Endpoints (`127.0.0.1:4242`)
@@ -302,12 +299,12 @@ Optionally paired with T3 Code's native HTTP MCP endpoint (`Cmd+K` → _Use T3 C
 
 ## 9. Per-Channel Scheduled Work
 
-Every Discord channel maintains its own list of scheduled jobs in `gateway.db`, allowing each channel (e.g., `#ops`, `#research`, `#coding`, `#proj-foo`) to run recurring or one-shot background workflows automatically on a timer.
+Every Discord channel maintains its own list of scheduled jobs in `gateway.db`, allowing each channel (e.g., `#ops`, `#research`, `#coding`) to run recurring or one-shot background workflows automatically on a timer.
 
 ### 9.1 Job Model & Execution
 
 - **Schedule Types:** Standard 5-field cron expressions (e.g., `0 8 * * 1-5` in local timezone), fixed intervals (e.g., every 4 hours), or one-shot timestamps (`run_at`).
-- **Saved Prompt & Context:** Each job stores a reusable prompt and optional `model_override` (defaulting to its channel's configured model and `default_project_path`).
+- **Saved Prompt & Context:** Each job stores a reusable prompt and optional `model_override` (defaulting to its channel's configured model).
 - **Thread Behavior (`thread_mode`):**
   - `new_thread` _(default)_: Creates a fresh Discord thread inside the owning channel per run (e.g., `⏰ Daily PR triage - Dec 7`) bound to a new `pi-durable` session.
   - `dedicated_thread`: Reuses one persistent Discord thread for that job, with optional `fresh_session: true` to start a clean LLM context per run while keeping outputs in one thread.
@@ -320,7 +317,6 @@ Every Discord channel maintains its own list of scheduled jobs in `gateway.db`, 
 - **Conversational Tool (`schedule_job`):** Ask `beansie-bot` directly in any channel (e.g., _"Every weekday at 8am, check my open GitHub PRs and summarize CI failures"_) - `beansie-bot` creates, lists, edits, pauses, deletes, or runs jobs scoped to that channel.
 - **Discord Slash Commands:**
   - `/schedule list` - show all scheduled jobs for the current channel (schedule, next run, status, prompt preview)
-  - `/schedule add` - register a new job for the current channel
   - `/schedule pause <id>` / `/schedule resume <id>` / `/schedule delete <id>`
   - `/schedule run <id>` - execute a job immediately on demand
 - **HTTP API:** `GET/POST /schedules`, `PATCH/DELETE /schedules/:id`, `POST /schedules/:id/run`.
@@ -350,7 +346,7 @@ beansie-bot/
 │   │   ├── backends.ts            # Pluggable LLM router: pi-ai (APIs/OAuth) + CLI adapters (claude/codex)
 │   │   ├── prompt.ts              # System prompt builder (persona + memory/* + channel context)
 │   │   └── tools/
-│   │       ├── bash.ts            # Direct zsh execution with timeout + audit log
+│   │       ├── bash.ts            # Direct zsh execution with timeout
 │   │       ├── browse-mcp.ts      # MCP client bridge to OpenCode Browse (`browse` stdio -> real browser)
 │   │       ├── memory.ts          # note_short_term + SQLite FTS5 search_history
 │   │       ├── schedule.ts        # Per-channel scheduled_jobs CRUD + run_now tool
@@ -385,5 +381,5 @@ beansie-bot/
   - Build `t3-code.ts` and `t3-watcher.ts` binding spawned T3 Code worktree threads 1:1 to Discord threads with bi-directional replies.
   - Build `scheduler.ts`, `schedule.ts` agent tool, `/schedule` slash commands, and `/schedules` HTTP endpoints so any Discord channel can run recurring or one-shot full agent threads on a timer.
 - **Phase 4 - Direct Bash + OpenCode Browse Integration:**
-  - Wire up direct `bash` execution with audit logging and attach **OpenCode Browse** (`anomalyco/browse`) as a `stdio` MCP server (with inline Discord screenshot uploads and 2FA/login handoff notifications).
+  - Wire up direct `bash` execution and attach **OpenCode Browse** (`anomalyco/browse`) as a `stdio` MCP server (with inline Discord screenshot uploads and 2FA/login handoff notifications).
   - Add the `launchd` plist (`com.beansie-bot.server.plist`) and the outside uptime ping.

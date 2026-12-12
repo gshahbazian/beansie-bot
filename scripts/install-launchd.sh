@@ -85,7 +85,7 @@ if ! command -v node >/dev/null 2>&1; then
   echo "error: node is not on PATH" >&2
   exit 1
 fi
-NODE_BIN="$(realpath "$(command -v node)")"
+NODE_BIN="$(cd "$REPO_ROOT" && node -p process.execPath)"
 NODE_BIN_DIR="$(dirname "$NODE_BIN")"
 
 extra_env=""

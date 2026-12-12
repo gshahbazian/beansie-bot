@@ -1,6 +1,6 @@
 # 0016. Supervise the server with a user LaunchAgent
 
-Status: Accepted, amended by [0018](0018-run-production-from-its-own-checkout.md)  
+Status: Accepted, amended by [0018](0018-run-production-from-its-own-checkout.md) and [0020](0020-give-the-service-the-login-shell-path.md)  
 Date: 2026-12-10
 
 ## Context

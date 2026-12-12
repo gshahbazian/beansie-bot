@@ -88,6 +88,23 @@ fi
 NODE_BIN="$(cd "$REPO_ROOT" && node -p process.execPath)"
 NODE_BIN_DIR="$(dirname "$NODE_BIN")"
 
+login_path="$(env -i HOME="$HOME" USER="$USER" zsh -lic 'echo $PATH' </dev/null 2>/dev/null | tail -n 1 || true)"
+if [ -z "$login_path" ]; then
+  echo "warning: could not read the login shell PATH; using the default PATH" >&2
+  login_path="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+fi
+service_path="$NODE_BIN_DIR"
+IFS=: read -ra login_dirs <<<"$login_path"
+for dir in "${login_dirs[@]}"; do
+  case "$dir" in
+    "" | */fnm_multishells/*) continue ;;
+  esac
+  case ":$service_path:" in
+    *":$dir:"*) continue ;;
+  esac
+  service_path+=":$dir"
+done
+
 extra_env=""
 add_env() {
   extra_env+="    <key>$(xml_escape "$1")</key>"$'\n'"    <string>$(xml_escape "$2")</string>"$'\n'
@@ -101,7 +118,7 @@ done < <(compgen -e | grep '^OTEL_' | sort || true)
 
 render() {
   sed \
-    -e "s|__NODE_BIN_DIR__|$(sed_replacement "$NODE_BIN_DIR")|g" \
+    -e "s|__PATH__|$(sed_replacement "$service_path")|g" \
     -e "s|__NODE_BIN__|$(sed_replacement "$NODE_BIN")|g" \
     -e "s|__REPO_ROOT__|$(sed_replacement "$REPO_ROOT")|g" \
     -e "s|__HOME__|$(sed_replacement "$HOME")|g" \

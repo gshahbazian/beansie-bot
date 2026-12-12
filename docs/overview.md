@@ -114,7 +114,7 @@ pnpm dev
 
 Check health from another shell with `curl http://127.0.0.1:4242/health`. Use `pnpm start` to run without a file watcher.
 
-On the Mac mini, production runs from its own clone of `main` at `~/.beansie-bot`, not from your development checkout. Set up config and model credentials first, then run `setup`. It clones the repo, installs dependencies, and installs the user LaunchAgent from that clone. `launchd` starts Node directly with a stable path and does not load shell profiles. The installer passes through `CONFIG_PATH` and `OTEL_*` values when present.
+On the Mac mini, production runs from its own clone of `main` at `~/.beansie-bot`, not from your development checkout. Set up config and model credentials first, then run `setup`. It clones the repo, installs dependencies, and installs the user LaunchAgent from that clone. `launchd` starts Node directly with a stable path and does not load shell profiles. The installer copies your login shell's `PATH` into the agent, with Node's bin directory first, and passes through `CONFIG_PATH` and `OTEL_*` values when present. Re-run `setup` after changing `PATH` in your dotfiles.
 
 ```sh
 ./scripts/beansie setup

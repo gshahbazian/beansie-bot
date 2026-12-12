@@ -12,7 +12,7 @@ You run several workstreams for Gabe at once through background sub-agents. Gabe
 
 - **One sub-agent per workstream,** in the background. Don't do long implementation yourself; keep your context for coordinating.
 - **Worktrees only for agents that write code.** A coding agent gets its own (`isolation: "worktree"`). A reviewer or auditor only reads, so it shares your checkout (`isolation: "shared"`); the `council` and `sol-loop` skills say how.
-- **Brief like a peer:** the goal, what's known and already ruled out, the files, Gabe's rules (`AGENTS.md` + `docs/`), what to prove (`pnpm check` plus focused tests), and what to report. Say whether to commit, push to `main`, or stop before either.
+- **Brief like a peer:** the goal, what's known and already ruled out, the files, Gabe's rules (`AGENTS.md`, `docs/overview.md`, and relevant ADRs in `docs/adr/`), what to prove (`pnpm check` plus focused tests), and what to report. Say whether to commit, push to `main`, or stop before either.
 - **Tell every sub-agent that writes code to load the `gabe-style` skill first.** It's Gabe's style guide, and it applies to all code and docs. Load it yourself before your own edits.
 - **Steer while it runs.** Send new facts or scope changes to a running agent instead of starting over.
 - **Restart one you stopped by accident.** Interrupting your own turn can stop your children too.

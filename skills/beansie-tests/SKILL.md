@@ -16,8 +16,8 @@ Before committing, review every new or modified test in your diff and delete any
 Keep a test only if it proves **core behavior**, a **critical invariant**, or a **real regression** that existing tests do not already cover:
 
 - **Durability & recovery:** SQLite migrations, FTS5 search, crash-safe persistence, and `pi-durable` session/checkpoint resume.
-- **Core workflows:** Discord channel routing, message-level thread forking lineage, per-channel scheduled job overlap/misfire behavior, nightly dream validation + atomic git commit, T3 thread watcher transitions, and core HTTP API contracts.
-- **Security & isolation boundaries:** `ALLOWED_USER_IDS` gating and secret stripping from child shell environments.
+- **Core workflows:** Discord channel routing, message-level thread forking lineage, per-channel scheduled job overlap and missed-tick coalescing, nightly dream validation + atomic git commit, T3 MCP delegation, and core HTTP API contracts.
+- **Security & isolation boundaries:** `ALLOWED_USER_IDS` gating, loopback HTTP guards, and turn-scoped MCP authentication.
 - **Real regressions:** A bug that actually happened in normal use and needs a permanent guardrail.
 
 ### Delete (Scratch Tests)

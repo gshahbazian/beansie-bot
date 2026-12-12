@@ -26,6 +26,11 @@ The server listens on `http://127.0.0.1:4242` by default. To change settings, co
 curl http://127.0.0.1:4242/health
 ```
 
+## Documentation
+
+- [System overview](docs/overview.md)
+- [Architecture decisions](docs/adr/)
+
 ## Scripts
 
 ```bash

@@ -1,6 +1,6 @@
 # 0011. Keep channel and scheduler scope small
 
-Status: Accepted  
+Status: Accepted, amended by [0019](0019-post-a-short-trigger-for-scheduled-jobs.md)  
 Date: 2026-12-11
 
 ## Context
@@ -13,4 +13,4 @@ Drop `tool_audit`, `#audit`, per-project channel conventions, and `/schedule add
 
 ## Consequences
 
-New sessions default to the user's home, and T3 launches need a project or scratch. Scheduled prompts and replies appear in Discord. The job row retains its latest outcome. There is no separate audit or scheduler run ledger. Changing a job's timing uses delete and re-create.
+New sessions default to the user's home, and T3 launches need a project or scratch. Scheduled runs and replies appear in Discord. The job row retains its latest outcome. There is no separate audit or scheduler run ledger. Changing a job's timing uses delete and re-create.

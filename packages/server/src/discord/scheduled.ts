@@ -1,7 +1,6 @@
 import { ChannelType } from "discord.js";
 import { Context, DateTime, Effect, Layer } from "effect";
 
-import { errorForLog } from "../logging.ts";
 import { formatThreadName } from "./format.ts";
 import { DiscordRouter } from "./router.ts";
 import { ChannelSessions } from "./sessions.ts";
@@ -14,8 +13,10 @@ const SCHEDULED_REACTION = "⏰";
 
 const DAY_FORMAT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" });
 
+export const scheduledTrigger = (name: string) => `${SCHEDULED_REACTION} ${name}`;
+
 export const scheduledThreadName = (name: string, at: DateTime.Utc) =>
-  formatThreadName(`${SCHEDULED_REACTION} ${name} - ${DAY_FORMAT.format(DateTime.toDate(at))}`);
+  formatThreadName(`${scheduledTrigger(name)} - ${DAY_FORMAT.format(DateTime.toDate(at))}`);
 
 const makeScheduledExecutor = Effect.gen(function* () {
   const transport = yield* DiscordTransport;
@@ -43,13 +44,10 @@ const makeScheduledExecutor = Effect.gen(function* () {
       });
     }
     const target = job.threadMode === "new_thread" ? yield* openThread(channel, job) : channel;
-    const sent = yield* transport.sendMessage(target.id, { content: job.prompt });
+    const sent = yield* transport.sendMessage(target.id, {
+      content: scheduledTrigger(job.name),
+    });
     yield* onTriggerSent(sent.id);
-    if (job.threadMode === "channel") {
-      yield* transport
-        .addReaction(target.id, sent.id, SCHEDULED_REACTION)
-        .pipe(Effect.catch((error) => Effect.logDebug("Could not react", errorForLog(error))));
-    }
     return yield* router.runTurnWithOutcome({
       ...sent,
       channel: target,

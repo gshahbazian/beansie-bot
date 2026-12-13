@@ -308,8 +308,12 @@ describe("SchedulerService", () => {
         );
         expect(thread?.name).toMatch(/^⏰ digest - [A-Z][a-z]{2} \d{1,2}$/u);
         const [trigger, reply] = discord.botMessages(thread ?? general);
-        expect(trigger?.content).toBe("Summarize what changed overnight");
+        expect(trigger?.content).toBe("⏰ digest");
         expect(reply?.content).toBe("large heard [Summarize what changed overnight]");
+        const record = yield* Effect.flatMap(GatewayDb, (db) =>
+          db.getMessageByDiscordId(trigger?.id ?? ""),
+        );
+        expect(Option.getOrThrow(record).contentText).toBe("Summarize what changed overnight");
         expect(yield* getBinding(thread ?? general)).toMatchObject({
           kind: "scheduled",
           modelOverride: "faux/large",
@@ -323,8 +327,7 @@ describe("SchedulerService", () => {
         const failed = yield* waitForJob(failing.id, (job) => job.lastStatus !== "running");
         expect(failed).toMatchObject({ lastStatus: "failed", lastError: "failed" });
         const [posted] = discord.botMessages(ops);
-        expect(posted?.content).toBe("Summarize what changed overnight");
-        expect(posted?.reactions.has("⏰")).toBe(true);
+        expect(posted?.content).toBe("⏰ digest");
 
         faux.setResponses([echoPrompts]);
         discord.rejectReplies = "disabled";
@@ -375,7 +378,7 @@ describe("SchedulerService", () => {
 
       const [deletedTrigger] = discord.botMessages(ops);
       discord.messages.delete(deletedTrigger?.id ?? "");
-      faux.setResponses([echoPrompts]);
+      faux.setResponses([echoPrompts, echoPrompts, echoPrompts]);
 
       yield* Effect.gen(function* () {
         const scheduler = yield* SchedulerService;
@@ -391,7 +394,27 @@ describe("SchedulerService", () => {
         expect(yield* getJob(ids.kept)).toMatchObject({ lastStatus: "running" });
         expect(yield* getJob(ids.deleted)).toMatchObject({ lastStatus: "running" });
 
+        const db = yield* GatewayDb;
+        const unsubmitted = yield* addDueJob({
+          discordChannelId: general.id,
+          threadMode: "channel",
+          nextRunAt: null,
+        });
+        yield* db.claimManualScheduledJob(unsubmitted.id, yield* DateTime.now);
+        const trigger = discord.send(general, { content: "⏰ digest" });
+        yield* db.setScheduledJobActiveMessage(unsubmitted.id, trigger.id);
+        yield* db.admitTurn({
+          discordMessageId: trigger.id,
+          discordChannelId: general.id,
+          sessionId: yield* Effect.flatMap(PiDurableService, (pi) => pi.createSession()),
+        });
+
         yield* recoverTurns;
+        const recovered = yield* waitForJob(unsubmitted.id, (job) => job.lastStatus !== "running");
+        expect(recovered).toMatchObject({ lastStatus: "completed" });
+        expect(discord.replyTo(trigger)?.content).toBe(
+          "small heard [Summarize what changed overnight]",
+        );
         expect(yield* getJob(ids.deleted)).toMatchObject({
           lastStatus: "failed",
           lastError: "message_deleted",

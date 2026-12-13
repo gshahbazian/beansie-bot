@@ -470,6 +470,14 @@ const makeGatewayDb = Effect.gen(function* () {
     `,
   });
 
+  const findScheduledJobByMessage = SqlSchema.findOneOption({
+    Request: DiscordId,
+    Result: ScheduledJob,
+    execute: (activeMessageId) => sql`
+      SELECT * FROM scheduled_jobs WHERE active_message_id = ${activeMessageId}
+    `,
+  });
+
   const findDueScheduledJobs = SqlSchema.findAll({
     Request: Schema.DateTimeUtcFromString,
     Result: ScheduledJob,
@@ -1002,6 +1010,11 @@ const makeGatewayDb = Effect.gen(function* () {
     toDbError("getScheduledJob"),
   );
 
+  const getScheduledJobByMessage = Effect.fn("GatewayDb.getScheduledJobByMessage")(
+    (activeMessageId: string) => findScheduledJobByMessage(activeMessageId),
+    toDbError("getScheduledJobByMessage"),
+  );
+
   const listDueScheduledJobs = Effect.fn("GatewayDb.listDueScheduledJobs")(
     (now: DateTime.Utc) => findDueScheduledJobs(now),
     toDbError("listDueScheduledJobs"),
@@ -1227,6 +1240,7 @@ const makeGatewayDb = Effect.gen(function* () {
     findChannelBySession,
     listScheduledJobs,
     getScheduledJob,
+    getScheduledJobByMessage,
     listDueScheduledJobs,
     createScheduledJob,
     pauseScheduledJob,
@@ -1362,6 +1376,9 @@ export class GatewayDb extends Context.Service<
     readonly getScheduledJob: (
       id: number,
       channelId?: string,
+    ) => Effect.Effect<Option.Option<ScheduledJob>, DbError>;
+    readonly getScheduledJobByMessage: (
+      activeMessageId: string,
     ) => Effect.Effect<Option.Option<ScheduledJob>, DbError>;
     readonly listDueScheduledJobs: (
       now: DateTime.Utc,

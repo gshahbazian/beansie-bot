@@ -541,6 +541,14 @@ const makeDiscordRouter = Effect.gen(function* () {
       ),
     );
 
+  const withScheduledPrompt = Effect.fnUntraced(function* (message: FetchedMessage) {
+    const job = yield* retryRecovery(db.getScheduledJobByMessage(message.id));
+    if (Option.isNone(job)) {
+      return message;
+    }
+    return { ...message, content: job.value.prompt };
+  });
+
   const isStillAllowed = Effect.fnUntraced(function* (message: FetchedMessage) {
     const isForkPrompt = message.author.id === (yield* transport.botUserId);
     if (!isForkPrompt && !isAllowedMessage(policy, message)) {
@@ -605,12 +613,13 @@ const makeDiscordRouter = Effect.gen(function* () {
 
   const recoverTurn = (turn: DiscordTurn) =>
     Effect.gen(function* () {
-      const message = yield* fetchTurnMessage(turn);
-      if (Option.isNone(message)) {
+      const fetched = yield* fetchTurnMessage(turn);
+      if (Option.isNone(fetched)) {
         return;
       }
+      const message = yield* withScheduledPrompt(fetched.value);
       const admitted = yield* Deferred.make<void>();
-      yield* resumeTurn(turn, message.value, admitted).pipe(
+      yield* resumeTurn(turn, message, admitted).pipe(
         Effect.catch(abandonTurn(turn, "Could not resume an unfinished turn")),
         turnSpan(turn.discordMessageId, turn.discordChannelId, true),
         Effect.ensuring(Deferred.succeed(admitted, undefined)),

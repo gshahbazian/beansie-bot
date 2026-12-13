@@ -29,7 +29,9 @@ Channel names are conventions. Configure the last two by ID.
 
 A text channel gets a root session when needed. To branch, use Discord's **Create Thread** on a recorded message and send a message in the public thread. The thread ID is the starter message ID, which maps to the exact durable entry. Wait for the reply to finish if the starter is still streaming. A thread without a recorded starter gets a fresh session. A fork keeps the model from its checkpoint and progresses independently.
 
-Each queued Discord message gets its own turn. Replies stream through throttled edits with typing and status reactions. Longer replies split at Discord's limit of 2,000 characters, preserving code fences. Replies above 6,000 characters get a preview and a `response.md` attachment. After a restart, unfinished turns are recovered with at-least-once reply delivery. Missed messages in an existing channel are picked up on its next live message and added as context without triggering turns of their own.
+Each queued Discord message gets its own turn. Replies stream through throttled edits with typing and status reactions. Longer replies split at Discord's limit of 2,000 characters, preserving code fences. Replies above 6,000 characters get a preview and a `response.md` attachment. A turn that answers with exactly `NO_REPLY` posts nothing and marks the message with ✅. After a restart, unfinished turns are recovered with at-least-once reply delivery. Missed messages in an existing channel are picked up on its next live message and added as context without triggering turns of their own.
+
+React to one of beansie's replies in the current session to run a turn about it. 🔍 asks for more detail, ✂️ for a shorter version, and 📌 saves its key facts to memory. Any other emoji is a signal the model interprets, often without replying. An answer arrives as a reply to the reacted message. Reaction turns are best effort: they are not recovered after a crash, and reactions made while offline are ignored.
 
 ### Slash commands
 

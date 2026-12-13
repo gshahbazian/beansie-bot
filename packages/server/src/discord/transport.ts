@@ -57,6 +57,14 @@ export interface InboundMessage extends Omit<TurnMessage, "channel"> {
   readonly type: MessageType;
 }
 
+export interface InboundReaction {
+  readonly channelId: string;
+  readonly messageId: string;
+  readonly emoji: string;
+  readonly user: { readonly id: string; readonly bot: boolean };
+  readonly guildId: string | null;
+}
+
 export interface FetchedMessage extends InboundMessage {
   readonly channel: DiscordChannel;
 }
@@ -94,6 +102,10 @@ export class DiscordTransport extends Context.Service<
       messageId: string,
       payload: OutboundMessage,
     ) => Effect.Effect<SentMessage, DiscordError>;
+    readonly deleteMessage: (
+      channelId: string,
+      messageId: string,
+    ) => Effect.Effect<void, DiscordError>;
     readonly fetchMessage: (
       channelId: string,
       messageId: string,

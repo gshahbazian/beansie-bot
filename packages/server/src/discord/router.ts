@@ -21,22 +21,22 @@ import { errorForLog } from "../logging.ts";
 import { PiDurableError, PiDurableService } from "../runtime/pi-durable.ts";
 import { DbError, GatewayDb } from "../storage/gateway-db.ts";
 import { Transcripts } from "../storage/transcripts.ts";
-import { isAllowedMessage } from "./access.ts";
+import { isAllowedMessage, isAllowedReaction } from "./access.ts";
 import {
   buildPassiveInput,
   buildUserInput,
   checkAttachmentLimits,
   describeMessage,
 } from "./attachments.ts";
-import { formatErrorNotice } from "./format.ts";
+import { formatErrorNotice, formatReactionPrompt } from "./format.ts";
 import { ChannelSessions } from "./sessions.ts";
 import { react, retryDelivery, streamTurn } from "./streamer.ts";
 import { DiscordError, DiscordTransport, isUnavailable } from "./transport.ts";
 import type { TurnEvent } from "../runtime/pi-durable.ts";
 import type { ChannelSession, DiscordTurn } from "../storage/gateway-db.ts";
 import type { MessageRecord } from "../storage/message-record.ts";
-import type { DeliveredReply } from "./streamer.ts";
-import type { FetchedMessage, InboundMessage, TurnMessage } from "./transport.ts";
+import type { DeliveredReply, ReplyTurn, TurnRecorder } from "./streamer.ts";
+import type { FetchedMessage, InboundMessage, InboundReaction, TurnMessage } from "./transport.ts";
 
 export type ConnectionState = "connected" | "reconnecting";
 
@@ -59,6 +59,12 @@ interface TurnTarget {
 }
 
 interface StartedTurn extends TurnTarget {
+  readonly events: Stream.Stream<TurnEvent, PiDurableError>;
+}
+
+interface StartedReaction {
+  readonly sessionId: string;
+  readonly modelId: string | null;
   readonly events: Stream.Stream<TurnEvent, PiDurableError>;
 }
 
@@ -119,9 +125,29 @@ const turnSpan = (discordMessageId: string, discordChannelId: string, isRecovery
     },
   });
 
+const reactionSpan = ({ messageId, channelId }: InboundReaction) =>
+  Effect.withSpan("DiscordRouter.handleReaction", {
+    root: true,
+    attributes: { "discord.message_id": messageId, "discord.channel_id": channelId },
+  });
+
 const annotateOutcome = (outcome: string) => Effect.annotateCurrentSpan("beansie.outcome", outcome);
 
 const settleAs = (outcome: RunOutcome) => annotateOutcome(outcome).pipe(Effect.as(outcome));
+
+const streamReply = (reply: ReplyTurn, recorder: TurnRecorder) =>
+  streamTurn(reply, recorder).pipe(
+    Effect.catchIf(isUnavailable, (error) =>
+      Effect.logWarning("Discord reply has nowhere to go", errorForLog(error)).pipe(
+        Effect.as("undeliverable" as const),
+      ),
+    ),
+    Effect.catch((error) =>
+      Effect.logError("Discord reply could not be delivered", errorForLog(error)).pipe(
+        Effect.as("undelivered" as const),
+      ),
+    ),
+  );
 
 const makeDiscordRouter = Effect.gen(function* () {
   const { discord } = yield* AppConfig;
@@ -181,8 +207,22 @@ const makeDiscordRouter = Effect.gen(function* () {
     );
   };
 
-  const recorderFor = ({ message, sessionId, generation: turnGeneration }: TurnTarget) => {
-    const shared = { discordChannelId: message.channel.id, sessionId };
+  const recordReply = (discordChannelId: string, sessionId: string) => (reply: DeliveredReply) =>
+    recordMessage({
+      discordChannelId,
+      sessionId,
+      discordMessageId: reply.messageId,
+      entryId: reply.entryId,
+      role: "assistant",
+      contentText: reply.contentText,
+      createdAt: DateTime.makeUnsafe(reply.createdTimestamp),
+    });
+
+  const recorderFor = ({
+    message,
+    sessionId,
+    generation: turnGeneration,
+  }: TurnTarget): TurnRecorder => {
     return {
       accepted: (entryId: string) =>
         db.settleClaimedPassiveNotes(message.channel.id, message.id).pipe(
@@ -194,17 +234,15 @@ const makeDiscordRouter = Effect.gen(function* () {
           Effect.andThen(advanceCursor(message, turnGeneration)),
         ),
       replyCreated: (replyMessageId: string) => db.setTurnReply(message.id, replyMessageId),
-      replyDelivered: (reply: DeliveredReply) =>
-        recordMessage({
-          ...shared,
-          discordMessageId: reply.messageId,
-          entryId: reply.entryId,
-          role: "assistant",
-          contentText: reply.contentText,
-          createdAt: DateTime.makeUnsafe(reply.createdTimestamp),
-        }),
+      replyDelivered: recordReply(message.channel.id, sessionId),
     };
   };
+
+  const reactionRecorder = (channelId: string, sessionId: string): TurnRecorder => ({
+    accepted: () => Effect.void,
+    replyCreated: () => Effect.void,
+    replyDelivered: recordReply(channelId, sessionId),
+  });
 
   const replyFailure = Effect.fnUntraced(function* (message: TurnMessage, error: Error) {
     yield* Effect.logError("Discord turn could not start", errorForLog(error));
@@ -403,7 +441,7 @@ const makeDiscordRouter = Effect.gen(function* () {
         "beansie.model": modelId ?? "unknown",
       });
       yield* Effect.logInfo("Discord turn started", { model: modelId });
-      const [duration, outcome] = yield* streamTurn(
+      const [duration, outcome] = yield* streamReply(
         {
           channelId: message.channel.id,
           messageId: message.id,
@@ -416,16 +454,6 @@ const makeDiscordRouter = Effect.gen(function* () {
         },
         recorderFor(turn),
       ).pipe(
-        Effect.catchIf(isUnavailable, (error) =>
-          Effect.logWarning("Discord reply has nowhere to go", errorForLog(error)).pipe(
-            Effect.as("undeliverable" as const),
-          ),
-        ),
-        Effect.catch((error) =>
-          Effect.logError("Discord reply could not be delivered", errorForLog(error)).pipe(
-            Effect.as("undelivered" as const),
-          ),
-        ),
         Effect.tap((result) => {
           if (result === "interrupted") {
             return Effect.void;
@@ -516,6 +544,87 @@ const makeDiscordRouter = Effect.gen(function* () {
       return;
     }
     yield* Effect.asVoid(runTurnWithGeneration({ ...message, channel }, turnGeneration.value));
+  });
+
+  const admitReaction = Effect.fnUntraced(function* (reaction: InboundReaction) {
+    const binding = yield* db.getChannelSession(reaction.channelId);
+    if (Option.isNone(binding)) {
+      return Option.none<StartedReaction>();
+    }
+    const { sessionId } = binding.value;
+    const reacted = Option.filter(
+      yield* db.getMessageByDiscordId(reaction.messageId),
+      (record) => record.role === "assistant" && record.sessionId === sessionId,
+    );
+    if (Option.isNone(reacted)) {
+      return Option.none<StartedReaction>();
+    }
+    const info = yield* pi.getSession(sessionId);
+    const modelId = Option.isSome(info) ? info.value.modelId : null;
+    const prompt = formatReactionPrompt(reaction.emoji, reacted.value.contentText);
+    const events = yield* pi.startTurn(sessionId, prompt);
+    return Option.some<StartedReaction>({ sessionId, modelId, events });
+  });
+
+  const deliverReaction = Effect.fnUntraced(
+    function* (reaction: InboundReaction, { sessionId, modelId, events }: StartedReaction) {
+      const { channelId, messageId } = reaction;
+      yield* Effect.annotateCurrentSpan({
+        "beansie.session_id": sessionId,
+        "beansie.model": modelId ?? "unknown",
+      });
+      yield* Effect.logInfo("Discord reaction turn started", {
+        model: modelId,
+        emoji: reaction.emoji,
+      });
+      const [duration, outcome] = yield* Effect.timed(
+        streamReply(
+          { channelId, messageId, replyMessageId: null, events },
+          reactionRecorder(channelId, sessionId),
+        ),
+      );
+      yield* annotateOutcome(outcome);
+      yield* Effect.logInfo("Discord reaction turn finished", {
+        model: modelId,
+        outcome,
+        durationMs: Math.round(Duration.toMillis(duration)),
+      });
+    },
+    (effect, _reaction, { sessionId }) => Effect.annotateLogs(effect, { sessionId }),
+  );
+
+  const runReaction = (reaction: InboundReaction): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      yield* hasRecovered.await;
+      const started = yield* sessions.withLock(reaction.channelId, admitReaction(reaction));
+      if (Option.isNone(started)) {
+        return;
+      }
+      yield* deliverReaction(reaction, started.value);
+    }).pipe(
+      Effect.scoped,
+      Effect.catch((error) => {
+        if (isShutdown(error)) {
+          return Effect.void;
+        }
+        return Effect.logError("Discord reaction turn could not start", errorForLog(error)).pipe(
+          Effect.andThen(react(reaction, "failed")),
+        );
+      }),
+      messageLogs(reaction.messageId, reaction.channelId),
+      Effect.provide(services),
+      reactionSpan(reaction),
+    );
+
+  const handleReaction = Effect.fnUntraced(function* (reaction: InboundReaction) {
+    if (!isAllowedReaction(policy, reaction)) {
+      return;
+    }
+    if (Option.isNone(yield* captureConnection)) {
+      yield* Effect.logDebug("Ignoring a Discord reaction replayed while reconnecting");
+      return;
+    }
+    yield* runReaction(reaction);
   });
 
   const setConnection = (state: ConnectionState) =>
@@ -648,13 +757,21 @@ const makeDiscordRouter = Effect.gen(function* () {
     Effect.ensuring(hasRecovered.open),
   );
 
-  return { handleMessage, runTurn, runTurnWithOutcome, recoverTurns, setConnection };
+  return {
+    handleMessage,
+    handleReaction,
+    runTurn,
+    runTurnWithOutcome,
+    recoverTurns,
+    setConnection,
+  };
 });
 
 export class DiscordRouter extends Context.Service<
   DiscordRouter,
   {
     readonly handleMessage: (message: InboundMessage) => Effect.Effect<void>;
+    readonly handleReaction: (reaction: InboundReaction) => Effect.Effect<void>;
     readonly runTurn: (message: TurnMessage) => Effect.Effect<void>;
     readonly runTurnWithOutcome: (message: TurnMessage) => Effect.Effect<RunOutcome>;
     readonly recoverTurns: Effect.Effect<boolean>;

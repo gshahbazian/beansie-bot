@@ -26,7 +26,13 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
 import type { Path, Scope } from "effect";
 import type { AutocompleteChoice, CommandRequest } from "./commands.ts";
-import type { DiscordChannel, InboundMessage, OutboundFile, OutboundMessage } from "./transport.ts";
+import type {
+  DiscordChannel,
+  InboundMessage,
+  InboundReaction,
+  OutboundFile,
+  OutboundMessage,
+} from "./transport.ts";
 
 export const GUILD = "100000000000000001";
 export const OWNER = "100000000000000002";
@@ -50,6 +56,7 @@ export class FakeDiscord {
   readonly channels = new Map<string, DiscordChannel>();
   readonly messages = new Map<string, StoredMessage>();
   readonly downloads = new Map<string, Uint8Array>();
+  readonly deleted: Array<string> = [];
   failNextSend: ((payload: OutboundMessage) => boolean) | undefined;
   rejectReplies: DiscordError["reason"] | undefined;
   failNextHistoryFetch = false;
@@ -224,6 +231,12 @@ export class FakeDiscord {
           message.files.splice(0, Infinity, ...files.map((file) => file.content));
           return message;
         }),
+      ),
+    deleteMessage: (_channelId, messageId) =>
+      this.#message("deleteMessage", messageId).pipe(
+        Effect.tap(({ content }) => Effect.sync(() => this.deleted.push(content))),
+        Effect.tap(({ id }) => Effect.sync(() => this.messages.delete(id))),
+        Effect.asVoid,
       ),
     fetchMessage: (_channelId, messageId) => this.#message("fetchMessage", messageId),
     fetchMessagesBefore: (channelId, beforeMessageId, limit) =>
@@ -413,6 +426,22 @@ export const longAnswer = (length: number) =>
 
 export const handle = (message: InboundMessage) =>
   Effect.flatMap(DiscordRouter, (router) => router.handleMessage(message));
+
+export const reactTo = (
+  message: InboundMessage & { readonly channel: DiscordChannel },
+  emoji: string,
+  overrides: Partial<InboundReaction> = {},
+) =>
+  Effect.flatMap(DiscordRouter, (router) =>
+    router.handleReaction({
+      channelId: message.channel.id,
+      messageId: message.id,
+      emoji,
+      user: { id: OWNER, bot: false },
+      guildId: GUILD,
+      ...overrides,
+    }),
+  );
 
 export const recoverTurns = Effect.flatMap(DiscordRouter, (router) => router.recoverTurns);
 

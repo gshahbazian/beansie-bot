@@ -11,6 +11,7 @@ import {
 import { BrowseService } from "./browse/client.ts";
 import { DiscordId } from "./discord-id.ts";
 import { DiscordService } from "./discord/client.ts";
+import { isSilentReply } from "./discord/format.ts";
 import { DreamService, formatDreamFailure } from "./memory/dream.ts";
 import { PiDurableService, TurnEvent } from "./runtime/pi-durable.ts";
 import { GatewayDb } from "./storage/gateway-db.ts";
@@ -563,7 +564,7 @@ const SessionsGroupLive = HttpApiBuilder.group(BeansieApi, "sessions", (handlers
         sessionId,
         userEntryId: accepted.entryId,
         assistantEntryId: completed.entryId,
-        text: completed.text,
+        text: isSilentReply(completed.text) ? "" : completed.text,
       };
     }, Effect.scoped);
 

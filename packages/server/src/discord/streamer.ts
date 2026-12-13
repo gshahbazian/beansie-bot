@@ -3,7 +3,14 @@ import { Effect, Latch, Option, Ref, Schedule, Stream } from "effect";
 import { errorForLog } from "../logging.ts";
 import { PiDurableError, TurnEvent } from "../runtime/pi-durable.ts";
 import type { TurnImage } from "../runtime/pi-durable.ts";
-import { appendNotice, formatErrorNotice, formatPreview, formatReply } from "./format.ts";
+import {
+  appendNotice,
+  formatErrorNotice,
+  formatPreview,
+  formatReply,
+  isSilentReply,
+  mayBecomeSilentReply,
+} from "./format.ts";
 import { DiscordError, DiscordTransport, isUnavailable } from "./transport.ts";
 import type { DbError } from "../storage/gateway-db.ts";
 import type { TranscriptError } from "../storage/transcripts.ts";
@@ -142,7 +149,7 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
     yield* previewChanged.await;
     yield* previewChanged.close;
     const { text } = yield* Ref.get(preview);
-    if (text.trim() !== "") {
+    if (text.trim() !== "" && !mayBecomeSilentReply(text)) {
       yield* writeReply({ content: formatPreview(text) });
     }
   }).pipe(
@@ -262,10 +269,22 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
     }
   });
 
+  const withdrawReply = Effect.gen(function* () {
+    const existing = yield* Ref.getAndSet(replyId, null);
+    if (existing === null) {
+      return;
+    }
+    yield* retryDelivery(transport.deleteMessage(channelId, existing)).pipe(
+      Effect.catchIf(isUnavailable, () => Effect.void),
+    );
+  });
+
   const endWithNotice = Effect.fnUntraced(function* (notice: string, standalone: string) {
     const { text } = yield* Ref.get(preview);
-    const content = text.trim() === "" ? standalone : appendNotice(text, notice);
-    yield* retryDelivery(writeReply({ content }));
+    if (text.trim() === "" || mayBecomeSilentReply(text)) {
+      return yield* retryDelivery(writeReply({ content: standalone }));
+    }
+    yield* retryDelivery(writeReply({ content: appendNotice(text, notice) }));
   });
 
   const finishUnanswered = Effect.fnUntraced(function* (error: PiDurableError) {
@@ -290,7 +309,11 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
   if (settled instanceof PiDurableError) {
     return yield* finishUnanswered(settled);
   }
-  yield* deliverAnswer(settled.entryId, settled.text);
+  if (isSilentReply(settled.text)) {
+    yield* withdrawReply;
+  } else {
+    yield* deliverAnswer(settled.entryId, settled.text);
+  }
   yield* react(turn, "completed");
   yield* clearProgress(turn);
   return "completed" as const;

@@ -10,8 +10,10 @@ const MAX_FENCE_MARKER_LENGTH = 20;
 const MAX_FENCE_INFO_LENGTH = 100;
 const MAX_FILE_NAME_LENGTH = 100;
 const MAX_ERROR_LENGTH = 300;
+const MAX_QUOTE_LENGTH = 200;
 
 const EMPTY_RESPONSE = "_(empty response)_";
+const NO_REPLY = "NO_REPLY";
 const PREVIEW_SUFFIX = "\n...";
 const FENCE_LINE = /^ {0,3}(?<marker>`{3,}|~{3,})(?<info>.*)$/u;
 
@@ -211,3 +213,22 @@ export const safeFileName = (name: string) => {
   const sanitized = name.replaceAll(/[^\w.-]+/gu, "_").replace(/^\.+/u, "");
   return sanitized.slice(-MAX_FILE_NAME_LENGTH) || "file";
 };
+
+export const isSilentReply = (text: string) => text.trim() === NO_REPLY;
+
+export const mayBecomeSilentReply = (text: string) => {
+  const trimmed = text.trim();
+  return trimmed !== "" && NO_REPLY.startsWith(trimmed);
+};
+
+const quoteFirstLine = (text: string) => {
+  const firstLine = text.split("\n").find((line) => line.trim() !== "") ?? "";
+  const quoted = firstLine.trim();
+  if (quoted.length <= MAX_QUOTE_LENGTH) {
+    return quoted;
+  }
+  return `${truncate(quoted, MAX_QUOTE_LENGTH)}…`;
+};
+
+export const formatReactionPrompt = (emoji: string, replyText: string) =>
+  `The user reacted ${emoji} to your message: "${quoteFirstLine(replyText)}"`;

@@ -12,6 +12,7 @@ export const PROMPT_FILES = {
   "summarize/instructions": "summarize/instructions.md",
   "dream/system": "dream/system.md",
   "dream/instructions": "dream/instructions.md",
+  "discord/replies": "discord/replies.md",
   "memory/long-term-intro": "memory/long-term-intro.md",
   "memory/short-term-intro": "memory/short-term-intro.md",
   "tools/note-short-term": "tools/note-short-term.md",

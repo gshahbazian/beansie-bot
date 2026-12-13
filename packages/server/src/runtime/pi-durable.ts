@@ -55,6 +55,7 @@ import type {
 import type { Scope } from "effect";
 
 import { browseExtension } from "../browse/extension.ts";
+import { discordExtension } from "../discord/extension.ts";
 import { AppConfig } from "../config.ts";
 import { BeansieMcpService } from "../mcp/service.ts";
 import { memoryExtension } from "../memory/extension.ts";
@@ -512,6 +513,7 @@ const makePiDurable = Effect.fnUntraced(function* (
   registry.install(yield* t3Extension);
   registry.install(yield* schedulerExtension);
   registry.install(yield* browseExtension);
+  registry.install(discordExtension);
 
   const onReport = (report: Report) => {
     runFork(logReport(report));

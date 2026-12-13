@@ -1,6 +1,6 @@
 import { MessageType } from "discord.js";
 
-import type { InboundMessage } from "./transport.ts";
+import type { InboundMessage, InboundReaction } from "./transport.ts";
 
 export interface AccessPolicy {
   readonly guildId: string | undefined;
@@ -23,6 +23,16 @@ export const isAllowedMessage = (policy: AccessPolicy, message: InboundMessage) 
     return false;
   }
   return policy.allowedUserIds.has(message.author.id) && !isEmptyMessage(message);
+};
+
+export const isAllowedReaction = (policy: AccessPolicy, reaction: InboundReaction) => {
+  if (reaction.user.bot) {
+    return false;
+  }
+  if (policy.guildId === undefined || reaction.guildId !== policy.guildId) {
+    return false;
+  }
+  return policy.allowedUserIds.has(reaction.user.id);
 };
 
 export const checkInteraction = (

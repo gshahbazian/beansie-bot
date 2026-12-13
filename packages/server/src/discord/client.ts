@@ -7,6 +7,7 @@ import {
   GatewayIntentBits,
   HTTPError,
   MessageFlags,
+  Partials,
   RESTJSONErrorCodes,
   Routes,
   Status,
@@ -20,10 +21,14 @@ import type {
   ClientEvents,
   Interaction,
   Message,
+  MessageReaction,
+  PartialMessageReaction,
+  PartialUser,
   PrivateThreadChannel,
   PublicThreadChannel,
   RESTPostAPIApplicationCommandsJSONBody,
   TextChannel,
+  User,
 } from "discord.js";
 
 import { AlertsService } from "../alerts.ts";
@@ -41,6 +46,7 @@ import type { AutocompleteRequest, CommandRequest } from "./commands.ts";
 import type {
   DiscordChannel,
   InboundMessage,
+  InboundReaction,
   OutboundFile,
   OutboundMessage,
   SentMessage,
@@ -53,6 +59,8 @@ const INTENTS = [
   GatewayIntentBits.MessageContent,
   GatewayIntentBits.GuildMessageReactions,
 ];
+
+const PARTIALS = [Partials.Message, Partials.Reaction, Partials.User];
 
 const DOWNLOAD_TIMEOUT = "30 seconds";
 const NO_MENTIONS = { parse: [], repliedUser: false };
@@ -108,6 +116,25 @@ const toInboundMessage = (message: Message): InboundMessage => ({
   webhookId: message.webhookId,
   guildId: message.guildId,
   type: message.type,
+});
+
+const reactionEmoji = ({ emoji }: MessageReaction | PartialMessageReaction) => {
+  const name = emoji.name ?? "an emoji";
+  if (emoji.id === null) {
+    return name;
+  }
+  return `:${name}:`;
+};
+
+const toInboundReaction = (
+  reaction: MessageReaction | PartialMessageReaction,
+  user: User | PartialUser,
+): InboundReaction => ({
+  channelId: reaction.message.channelId,
+  messageId: reaction.message.id,
+  emoji: reactionEmoji(reaction),
+  user: { id: user.id, bot: user.bot === true },
+  guildId: reaction.message.guildId,
 });
 
 const toSentMessage = ({ id, createdTimestamp }: Message): SentMessage => ({
@@ -213,6 +240,11 @@ const makeTransport = Effect.fnUntraced(function* (client: Client, guildId: stri
       })(effect),
   );
 
+  const deleteMessage = Effect.fnUntraced(function* (channelId: string, messageId: string) {
+    const channel = yield* findChannel("deleteMessage", channelId);
+    yield* request("deleteMessage", () => channel.messages.delete(messageId));
+  });
+
   const fetchMessage = Effect.fnUntraced(function* (channelId: string, messageId: string) {
     const channel = yield* findChannel("fetchMessage", channelId);
     const message = yield* request("fetchMessage", () =>
@@ -306,6 +338,7 @@ const makeTransport = Effect.fnUntraced(function* (client: Client, guildId: stri
   return {
     sendMessage,
     editMessage,
+    deleteMessage,
     fetchMessage,
     fetchMessagesBefore,
     fetchChannel,
@@ -380,7 +413,7 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
   }
 
   const client = yield* Effect.acquireRelease(
-    Effect.sync(() => new Client({ intents: INTENTS })),
+    Effect.sync(() => new Client({ intents: INTENTS, partials: PARTIALS })),
     (opened) => request("destroy", () => opened.destroy()).pipe(Effect.ignore),
   );
   const transport = yield* makeTransport(client, guildId);
@@ -481,6 +514,9 @@ const connect = Effect.fnUntraced(function* (botToken: Redacted.Redacted, guildI
     ),
   );
   yield* listen(Events.MessageCreate, (message) => router.handleMessage(toInboundMessage(message)));
+  yield* listen(Events.MessageReactionAdd, (reaction, user) =>
+    router.handleReaction(toInboundReaction(reaction, user)),
+  );
   yield* listen(Events.InteractionCreate, handleInteraction);
   yield* listen(Events.Error, (error) =>
     Effect.logError("Discord client error", errorForLog(error)),

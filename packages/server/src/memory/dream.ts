@@ -26,7 +26,7 @@ import { AppConfig, DEFAULT_DREAM_SCHEDULE, parseDreamSchedule } from "../config
 import { formatReply, MAX_MESSAGE_LENGTH } from "../discord/format.ts";
 import { errorForLog } from "../logging.ts";
 import { getPrompt, renderPrompt } from "../prompts.ts";
-import { isCliModel } from "../runtime/cli-providers/shared.ts";
+import { redactSecrets } from "../redact.ts";
 import { completeText } from "../runtime/complete-text.ts";
 import { BackendRouter } from "../runtime/models.ts";
 import { PiDurableService } from "../runtime/pi-durable.ts";
@@ -238,10 +238,15 @@ export const formatDreamReply = (result: DreamResult, maxLength = MAX_MESSAGE_LE
   return `${header}${clip(result.summary, budget)}${footer}`;
 };
 
-export const formatDreamFailure = (error: DreamError) =>
-  error.runId === null
-    ? `⚠️ Nightly dream run failed (${error.reason}). Check server logs.`
-    : `⚠️ Nightly dream run #${error.runId} failed (${error.reason}). Check server logs.`;
+const MAX_FAILURE_DETAIL_CHARS = 500;
+
+export const formatDreamFailure = (error: DreamError) => {
+  const detail = clip(redactSecrets(error.message), MAX_FAILURE_DETAIL_CHARS);
+  if (error.runId === null) {
+    return `⚠️ Nightly dream run failed (${error.reason}): ${detail}`;
+  }
+  return `⚠️ Nightly dream run #${error.runId} failed (${error.reason}): ${detail}`;
+};
 
 const formatDreamLog = (result: DreamResult, changelog: string) =>
   `🌙 **Dream run #${result.runId}**\n\n${result.summary}\n\n${changelog.trim()}\n\n**Commit:** \`${shortSha(result.gitCommitSha)}\`${diffStatBlock(result.diffStat, MAX_DIFF_STAT_CHARS)}${moreNotice(result.hasMore)}`;
@@ -479,36 +484,25 @@ const makeDreamService = Effect.gen(function* () {
             runId,
           }),
       ),
-      Effect.flatMap((model) =>
-        isCliModel(model)
-          ? new DreamError({
-              reason: "invalid_dream_model",
-              message: `Dream model "${config.models.dream}" must be a native model, not a CLI model`,
-              runId,
-            })
-          : Effect.succeed(model),
-      ),
     );
 
   const infer = Effect.fnUntraced(function* (runId: number, prompt: string) {
     const model = yield* resolveDreamModel(runId);
-    const text = yield* Effect.tryPromise((signal) =>
-      completeText(
-        backends.getModels(),
-        model,
-        { systemPrompt: DREAM_SYSTEM_PROMPT, prompt },
-        signal,
-      ),
-    ).pipe(
-      Effect.mapError(
-        (cause) =>
-          new DreamError({
-            reason: "model_failed",
-            message: `Dream model call failed: ${cause.message}`,
-            runId,
-          }),
-      ),
-    );
+    const text = yield* Effect.tryPromise({
+      try: (signal) =>
+        completeText(
+          backends.getModels(),
+          model,
+          { systemPrompt: DREAM_SYSTEM_PROMPT, prompt },
+          signal,
+        ),
+      catch: (cause) =>
+        new DreamError({
+          reason: "model_failed",
+          message: `Dream model call failed: ${errorForLog(cause)}`,
+          runId,
+        }),
+    });
     if (text === "") {
       return yield* new DreamError({
         reason: "model_failed",

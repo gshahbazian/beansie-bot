@@ -457,7 +457,7 @@ describe("beansie-bot HTTP API", () => {
       expect(yield* call("POST", "/dream")).toMatchObject({
         status: 502,
         json: {
-          message: "⚠️ Nightly dream run #3 failed (invalid_output). Check server logs.",
+          message: expect.stringContaining("⚠️ Nightly dream run #3 failed (invalid_output): "),
         },
       });
     });

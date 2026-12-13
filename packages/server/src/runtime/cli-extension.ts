@@ -23,7 +23,7 @@ import {
   renderHistory,
 } from "./cli-providers/shared.ts";
 import { completeText } from "./complete-text.ts";
-import { BackendRouter } from "./models.ts";
+import { BackendRouter, preferNative } from "./models.ts";
 
 const SUMMARY_SYSTEM_PROMPT = getPrompt("compaction/system");
 const SUMMARY_INSTRUCTIONS = getPrompt("compaction/instructions");
@@ -97,7 +97,7 @@ export const cliExtension = Effect.gen(function* () {
     },
   });
 
-  const compactNatively = hook(CompactionTask, {
+  const compactCliSession = hook(CompactionTask, {
     beforeCompact: async ({ messages, instructions, reason }, api, context) => {
       const conversationKey = String(api.conversationId);
       const agent = await api.snapshot(AgentDoc, api.conversationId, context);
@@ -116,27 +116,37 @@ export const cliExtension = Effect.gen(function* () {
         return undefined;
       }
 
-      const configured = await runPromise(router.nativeModels());
-      const candidates = currentIsNative ? [current, ...configured] : configured;
+      const configured = await runPromise(router.textModels());
+      const candidates = preferNative(
+        current === undefined ? configured : [current, ...configured],
+      );
       const prompt = summaryPrompt(messages, instructions);
-      for (const model of new Set(candidates)) {
+      const failures: Array<string> = [];
+      for (const model of candidates) {
         const request = { systemPrompt: SUMMARY_SYSTEM_PROMPT, prompt };
-        const summary = await completeText(api.models, model, request, context.abortSignal);
+        const summary = await completeText(api.models, model, request, context.abortSignal).catch(
+          (error: unknown) => {
+            context.abortSignal?.throwIfAborted();
+            failures.push(`${model.provider}/${model.id}: ${errorForLog(error)}`);
+            return "";
+          },
+        );
         if (summary !== "") {
           return { kind: "summary", summary };
         }
       }
 
       await runPromise(
-        Effect.logWarning("Declined to compact a CLI session: no native model could summarize it", {
+        Effect.logWarning("Declined to compact a CLI session: no model could summarize it", {
           conversationId: api.conversationId,
           reason,
           candidates: candidates.map((model) => `${model.provider}/${model.id}`),
+          failures,
         }),
       );
       return { kind: "decline" };
     },
   });
 
-  return defineExtension({ name: "cli-providers", hooks: [authorizeTurn, compactNatively] });
+  return defineExtension({ name: "cli-providers", hooks: [authorizeTurn, compactCliSession] });
 });

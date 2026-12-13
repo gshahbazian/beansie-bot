@@ -600,12 +600,16 @@ const makeDiscordCommands = Effect.gen(function* () {
     const prompt = `${history}\n\n${SUMMARIZE_INSTRUCTIONS}`;
     const request = { systemPrompt: SUMMARIZE_SYSTEM_PROMPT, prompt };
     const models = backends.getModels();
-    for (const model of yield* backends.nativeModels()) {
-      const summary = yield* Effect.tryPromise((signal) =>
-        completeText(models, model, request, signal),
-      ).pipe(
+    for (const model of yield* backends.textModels()) {
+      const summary = yield* Effect.tryPromise({
+        try: (signal) => completeText(models, model, request, signal),
+        catch: errorForLog,
+      }).pipe(
         Effect.catch((error) =>
-          Effect.logWarning("Could not summarize a fork", errorForLog(error)).pipe(Effect.as("")),
+          Effect.logWarning("Could not summarize a fork", {
+            model: `${model.provider}/${model.id}`,
+            error,
+          }).pipe(Effect.as("")),
         ),
       );
       if (summary !== "") {

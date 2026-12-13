@@ -59,6 +59,11 @@ const parseModelId = Effect.fnUntraced(function* (id: string) {
   return { provider, modelId };
 });
 
+export const preferNative = (models: Iterable<Model<Api>>) => {
+  const unique = [...new Set(models)];
+  return [...unique.filter((model) => !isCliModel(model)), ...unique.filter(isCliModel)];
+};
+
 const makeBackendRouter = Effect.fnUntraced(function* (models: MutableModels) {
   const config = yield* AppConfig;
 
@@ -91,10 +96,10 @@ const makeBackendRouter = Effect.fnUntraced(function* (models: MutableModels) {
     return findModel(id);
   });
 
-  const nativeModels = Effect.fn("BackendRouter.nativeModels")(function* () {
+  const textModels = Effect.fn("BackendRouter.textModels")(function* () {
     const ids = new Set([config.models.default, config.models.dream]);
     const found = yield* Effect.forEach(ids, (id) => Effect.option(findModel(id)));
-    return Array.getSomes(found).filter((model) => !isCliModel(model));
+    return preferNative(Array.getSomes(found));
   });
 
   const listModels = Effect.fn("BackendRouter.listModels")(() =>
@@ -108,7 +113,7 @@ const makeBackendRouter = Effect.fnUntraced(function* (models: MutableModels) {
     }),
   );
 
-  return { parseModelId, resolveModel, nativeModels, listModels, getModels: () => models };
+  return { parseModelId, resolveModel, textModels, listModels, getModels: () => models };
 });
 
 const buildModels = Effect.gen(function* () {
@@ -172,7 +177,7 @@ export class BackendRouter extends Context.Service<
   {
     readonly parseModelId: (id: string) => Effect.Effect<ParsedModelId, BackendError>;
     readonly resolveModel: (selection?: ModelSelection) => Effect.Effect<Model<Api>, BackendError>;
-    readonly nativeModels: () => Effect.Effect<ReadonlyArray<Model<Api>>>;
+    readonly textModels: () => Effect.Effect<ReadonlyArray<Model<Api>>>;
     readonly listModels: () => Effect.Effect<ReadonlyArray<Model<Api>>, BackendError>;
     readonly getModels: () => MutableModels;
   }

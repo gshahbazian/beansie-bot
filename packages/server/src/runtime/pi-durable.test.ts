@@ -69,12 +69,15 @@ const neverAnswer: FauxResponseFactory = (_context, options) =>
     options?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
   });
 
-const setup = Effect.fnUntraced(function* (cliEnv?: Record<string, string>) {
+const setup = Effect.fnUntraced(function* (
+  cliEnv?: Record<string, string>,
+  defaultModel = "faux/small",
+) {
   const fs = yield* FileSystem.FileSystem;
   const baseDir = yield* fs.makeTempDirectoryScoped();
   yield* fs.writeFileString(
     `${baseDir}/config.yaml`,
-    "dataDir: ./data\nmodels:\n  default: faux/small\n",
+    `dataDir: ./data\nmodels:\n  default: ${defaultModel}\n`,
   );
 
   const faux = fauxProvider({
@@ -390,6 +393,35 @@ describe("PiDurableService", () => {
         expect(summaryInput).toContain(toolResult);
         expect(summaryInput).toContain("Native reply");
         expect(answer.text).toContain("Summary includes mixed-thread");
+      }).pipe(Effect.provide(layer));
+    });
+
+    await runScoped(Effect.scoped(program));
+  });
+
+  it("compacts CLI sessions with a CLI model when no native model is configured", async () => {
+    const program = Effect.gen(function* () {
+      const { faux, cli, layer } = yield* setup(undefined, "cli-faux/default");
+      const long = "word ".repeat(16_000);
+      cli.setResponses([
+        fauxAssistantMessage("first"),
+        fauxAssistantMessage("second"),
+        fauxAssistantMessage("third"),
+        fauxAssistantMessage("the CLI summary"),
+        echoTranscript,
+      ]);
+
+      yield* Effect.gen(function* () {
+        const service = yield* PiDurableService;
+        const sessionId = yield* service.createSession({});
+        yield* ask(sessionId, long);
+        yield* ask(sessionId, long);
+        yield* ask(sessionId, "short");
+        const answer = yield* ask(sessionId, "last");
+
+        expect(answer.text).toContain("the CLI summary");
+        expect(cli.getPendingResponseCount()).toBe(0);
+        expect(faux.state.callCount).toBe(0);
       }).pipe(Effect.provide(layer));
     });
 

@@ -9,7 +9,8 @@ import type { ChildProcessSpawner } from "effect/process";
 import { agyCliProvider } from "./agy.ts";
 import { claudeCliProvider } from "./claude.ts";
 import { codexCliProvider } from "./codex.ts";
-import { authorizeCliRequest, CliRequest } from "./shared.ts";
+import { completeText } from "../complete-text.ts";
+import { authorizeCliRequest, authorizeModelOnlyRequest, CliRequest } from "./shared.ts";
 import type { CliProviderOptions, CliTurnGrant } from "./shared.ts";
 
 const mockCli = (exitCode: number) => `#!/usr/bin/env node
@@ -143,11 +144,12 @@ const finalMessage = (
   createCli: (options: CliProviderOptions) => Provider,
   output: ReadonlyArray<object>,
   exitCode = 0,
+  context = forkedContext,
 ) =>
   withMockCli(
     createCli,
     output,
-    ({ provider }) => Effect.promise(() => startStream(provider, forkedContext).result()),
+    ({ provider }) => Effect.promise(() => startStream(provider, context).result()),
     exitCode,
   );
 
@@ -380,6 +382,85 @@ describe("CLI providers", () => {
     },
   );
 
+  it.each([
+    [
+      "claude",
+      claudeCliProvider,
+      CLAUDE_OUTPUT,
+      mockCli(0),
+      ["--tools", "", "--strict-mcp-config"],
+    ],
+    ["codex", codexCliProvider, CODEX_OUTPUT, mockCli(0), ["-s", "read-only"]],
+    ["agy", agyCliProvider, [], mockAcpAgent, ["acp", "--sandbox"]],
+  ])(
+    "completes model-only text through %s with tools disabled and no turn grant",
+    async (_name, createCli, output, script, flags) => {
+      await withMockCli(
+        createCli,
+        output,
+        ({ provider, readRaw }) =>
+          Effect.gen(function* () {
+            const models = createModels();
+            models.setProvider(provider);
+            const [model] = provider.getModels();
+            if (model === undefined) {
+              throw new Error("The provider has no models");
+            }
+            const request = { systemPrompt: "Answer in JSON.", prompt: "Summarize." };
+            const text = yield* Effect.promise(() =>
+              completeText(models, model, request, undefined),
+            );
+
+            expect(text).toBe("Hello");
+            const raw = yield* readRaw;
+            expect(raw).toContain(JSON.stringify(flags).slice(1, -1));
+            expect(raw).not.toContain("--dangerously");
+            expect(raw).not.toContain("BEANSIE_MCP_TOKEN");
+            expect(raw).not.toContain('"optionId":"yes"');
+          }),
+        0,
+        script,
+      );
+    },
+  );
+
+  it("keeps only codex's answer after reading files and fails a tool-less run that fails", async () => {
+    const reading = [
+      { type: "thread.started", thread_id: "t" },
+      { type: "item.completed", item: { id: "1", type: "agent_message", text: "Let me look." } },
+      { type: "item.completed", item: { id: "2", type: "command_execution", command: "cat a" } },
+    ];
+    const request = { systemPrompt: "Answer in JSON.", prompt: "Summarize." };
+    const complete = (output: ReadonlyArray<object>) =>
+      withMockCli(codexCliProvider, output, ({ provider }) =>
+        Effect.gen(function* () {
+          const models = createModels();
+          models.setProvider(provider);
+          const [model] = provider.getModels();
+          if (model === undefined) {
+            throw new Error("The provider has no models");
+          }
+          const text = yield* Effect.promise(() =>
+            completeText(models, model, request, undefined).catch(
+              (error: unknown) => `threw: ${String(error)}`,
+            ),
+          );
+          return text;
+        }),
+      );
+
+    expect(
+      await complete([
+        ...reading,
+        { type: "item.completed", item: { id: "3", type: "agent_message", text: "{}" } },
+        { type: "turn.completed" },
+      ]),
+    ).toBe("{}");
+    expect(
+      await complete([...reading, { type: "turn.failed", error: { message: "usage limit" } }]),
+    ).toBe("threw: Error: usage limit");
+  });
+
   it("runs an agy turn over ACP with the beansie MCP server attached", async () => {
     await withMockCli(
       agyCliProvider,
@@ -475,7 +556,12 @@ describe("CLI providers", () => {
       errorMessage: "Claude CLI exited with code 1: connection closed",
     });
 
-    const afterTools = await finalMessage(claudeCliProvider, [CLAUDE_PREAMBLE, CLAUDE_TOOL_USE], 1);
+    const afterTools = await finalMessage(
+      claudeCliProvider,
+      [CLAUDE_PREAMBLE, CLAUDE_TOOL_USE],
+      1,
+      toolContext,
+    );
     expect(afterTools).toMatchObject({
       stopReason: "stop",
       content: [
@@ -498,6 +584,12 @@ describe("CLI providers", () => {
         const unauthorized = startStream(provider, forkedContext, { onPayload: () => undefined });
         const refused = yield* Effect.promise(() => unauthorized.result());
         expect(refused).toMatchObject({ stopReason: "error" });
+        const withTools = startStream(provider, toolContext, {
+          onPayload: authorizeModelOnlyRequest,
+        });
+        expect(yield* Effect.promise(() => withTools.result())).toMatchObject({
+          stopReason: "error",
+        });
         yield* Effect.flip(readCall);
 
         let granted: unknown;

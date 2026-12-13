@@ -1,6 +1,6 @@
 # 0004. Run local CLIs as pi-ai providers
 
-Status: Accepted, amended by [0017](0017-run-antigravity-over-acp.md)  
+Status: Accepted, amended by [0017](0017-run-antigravity-over-acp.md) and [0024](0024-run-model-only-tasks-on-cli-models.md)  
 Date: 2026-12-08
 
 ## Context

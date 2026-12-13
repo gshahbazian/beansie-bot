@@ -1,6 +1,6 @@
 # 0012. Version memory and consolidate in process
 
-Status: Accepted  
+Status: Accepted, amended by [0024](0024-run-model-only-tasks-on-cli-models.md)  
 Date: 2026-12-09
 
 ## Context

@@ -6,6 +6,7 @@ import {
   DateTime,
   Effect,
   Fiber,
+  FiberSet,
   FileSystem,
   Layer,
   Option,
@@ -15,11 +16,13 @@ import { TestClock } from "effect/testing";
 import { SqlClient } from "effect/sql";
 import { describe, expect, it } from "vitest";
 import type { FauxResponseFactory } from "@earendil-works/pi-ai/providers/faux";
+import type { ChildProcessSpawner } from "effect/process";
 
 import { BeansieMcpService } from "../mcp/service.ts";
 import { BrowseService } from "../browse/client.ts";
 import { AppConfig } from "../config.ts";
 import { runScoped, waitUntil } from "../discord/testing.ts";
+import { claudeCliProvider } from "../runtime/cli-providers/claude.ts";
 import { CliStatusBus } from "../runtime/cli-providers/status.ts";
 import { HostEnvironment } from "../runtime/host-env.ts";
 import { BackendRouter } from "../runtime/models.ts";
@@ -67,9 +70,19 @@ const answer =
     return fauxAssistantMessage(JSON.stringify(output));
   };
 
-const setupDream = Effect.fnUntraced(function* () {
+const mockClaude = (output: unknown) => `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from "node:fs";
+readFileSync(0, "utf8");
+writeFileSync(new URL("claude-args.json", import.meta.url), JSON.stringify(process.argv.slice(2)));
+process.stdout.write(JSON.stringify({ type: "result", result: ${JSON.stringify(JSON.stringify(output))} }) + "\\n");
+`;
+
+const setupDream = Effect.fnUntraced(function* (dreamModel = "faux/large") {
   const fs = yield* FileSystem.FileSystem;
   const baseDir = yield* fs.makeTempDirectoryScoped();
+  const claudeBinary = `${baseDir}/claude.mjs`;
+  yield* fs.writeFileString(claudeBinary, mockClaude(validOutput()));
+  yield* fs.chmod(claudeBinary, 0o755);
   yield* fs.writeFileString(
     `${baseDir}/config.yaml`,
     `dataDir: ./data
@@ -79,7 +92,7 @@ discord:
   dreamLogChannelId: "${DREAM_LOG}"
 models:
   default: faux/small
-  dream: faux/large
+  dream: ${dreamModel}
 `,
   );
   const faux = fauxProvider({
@@ -89,6 +102,14 @@ models:
   });
   const models = createModels();
   models.setProvider(faux.provider);
+  const runFork = yield* FiberSet.makeRuntime<
+    ChildProcessSpawner.ChildProcessSpawner,
+    void,
+    Error
+  >();
+  models.setProvider(
+    claudeCliProvider({ binary: claudeBinary, defaultCwd: baseDir, runFork, onToolUse: () => {} }),
+  );
   const sent: Array<Sent> = [];
   const sender: AlertSender = (channelId, payload) =>
     Effect.sync(() => sent.push({ channelId, content: payload.content }));
@@ -208,7 +229,9 @@ describe("DreamService", () => {
         expect(failure).toMatchObject({ reason: "invalid_output", runId });
         expect(sent.at(-1)).toEqual({
           channelId: ALERTS,
-          content: `⚠️ Nightly dream run #${runId} failed (invalid_output). Check server logs.`,
+          content: expect.stringContaining(
+            `run #${runId} failed (invalid_output): Dream model returned invalid output`,
+          ),
         });
       }
       expect((yield* db.getDreamState()).lastProcessedRowid).toBe(0);
@@ -294,6 +317,47 @@ describe("DreamService", () => {
     await runScoped(program);
   }, 30_000);
 
+  it("runs on a CLI model without tools", async () => {
+    const program = Effect.gen(function* () {
+      const { baseDir, boot } = yield* setupDream("cli-claude/default");
+      const { dream, db } = yield* boot;
+      yield* db.recordMessage(record(1, "session-1", "remember the canary"));
+
+      expect(yield* dream.runNow()).toMatchObject({ runId: 1, status: "completed" });
+      const args = yield* readFile(`${baseDir}/claude-args.json`);
+      expect(args).toContain('"--tools","","--strict-mcp-config"');
+      expect(args).not.toContain("--dangerously-skip-permissions");
+      expect(args).not.toContain("--mcp-config");
+    });
+
+    await runScoped(program);
+  }, 30_000);
+
+  it("reports the provider error when the dream model fails", async () => {
+    const program = Effect.gen(function* () {
+      const { faux, sent, boot } = yield* setupDream();
+      const { dream, db } = yield* boot;
+      yield* db.recordMessage(record(1, "session-1", "remember the canary"));
+      faux.setResponses([
+        fauxAssistantMessage("", {
+          stopReason: "error",
+          errorMessage: "Provider is not configured: anthropic",
+        }),
+      ]);
+
+      const failure = yield* Effect.flip(dream.runNow());
+      expect(failure).toMatchObject({ reason: "model_failed", runId: 1 });
+      expect(failure.message).toBe(
+        "Dream model call failed: Provider is not configured: anthropic",
+      );
+      expect(sent.at(-1)?.content).toBe(
+        "⚠️ Nightly dream run #1 failed (model_failed): Dream model call failed: Provider is not configured: anthropic",
+      );
+    });
+
+    await runScoped(program);
+  }, 30_000);
+
   it("refuses to overwrite memory that changed while the model was running", async () => {
     const program = Effect.gen(function* () {
       const { baseDir, faux, sent, boot } = yield* setupDream();
@@ -315,7 +379,8 @@ describe("DreamService", () => {
       expect(sent).toEqual([
         {
           channelId: ALERTS,
-          content: "⚠️ Nightly dream run #1 failed (memory_changed_during_run). Check server logs.",
+          content:
+            "⚠️ Nightly dream run #1 failed (memory_changed_during_run): Memory changed while the dream model was running",
         },
       ]);
     });

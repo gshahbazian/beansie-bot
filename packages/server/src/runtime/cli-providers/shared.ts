@@ -70,6 +70,15 @@ export const authorizeCliRequest = (request: CliRequest, grant: CliTurnGrant) =>
   return authorized;
 };
 
+const MODEL_ONLY_TURN = { conversationId: "", submissionIds: [] };
+
+export const authorizeModelOnlyRequest = (payload: unknown) => {
+  if (!Schema.is(CliRequest)(payload) || payload.toolsEnabled) {
+    return undefined;
+  }
+  return authorizeCliRequest(payload, { cwd: payload.cwd, turn: MODEL_ONLY_TURN });
+};
+
 const consumeAuthorization = (payload: unknown) => {
   if (typeof payload !== "object" || payload === null) {
     return undefined;
@@ -352,6 +361,8 @@ class MessageWriter {
   readonly #cliName: string;
   #outcome: CliOutcome | undefined;
   #sawToolUse = false;
+  #answerStart = 0;
+  readonly #toolsEnabled: boolean;
   #mcp: McpTurnHandle | undefined;
 
   constructor(
@@ -361,6 +372,7 @@ class MessageWriter {
     cliName: string,
   ) {
     this.#cliName = cliName;
+    this.#toolsEnabled = request.toolsEnabled;
     this.#stream = stream;
     this.#promptTokens = estimateTextTokens(request.systemPrompt + request.prompt);
     this.#message = {
@@ -406,6 +418,7 @@ class MessageWriter {
       ToolUse: () => {
         this.#sawToolUse = true;
         this.#closeBlock();
+        this.#answerStart = this.#message.content.length;
       },
       UsageReported: ({ usage }) => {
         Object.assign(this.#message.usage, usage);
@@ -431,7 +444,8 @@ class MessageWriter {
 
     const finished = CliEvent.$is("Finished")(this.#outcome) ? this.#outcome : undefined;
     const failure = this.#findFailure(exit);
-    const ranTools = this.#sawToolUse || this.#mcp?.sawUnsafeToolCall() === true;
+    const ranTools =
+      this.#toolsEnabled && (this.#sawToolUse || this.#mcp?.sawUnsafeToolCall() === true);
     if (failure !== undefined && !ranTools) {
       return this.#fail(
         "error",
@@ -442,6 +456,7 @@ class MessageWriter {
 
     this.#reconcileFinalText(finished?.text ?? "");
     if (failure === undefined) {
+      this.#keepAnswerAfterTools();
       this.#finish(finished?.reason ?? "stop");
       return Effect.void;
     }
@@ -451,6 +466,18 @@ class MessageWriter {
     );
     this.#finish("stop");
     return Effect.void;
+  }
+
+  #keepAnswerAfterTools() {
+    if (this.#toolsEnabled || this.#answerStart === 0) {
+      return;
+    }
+    const answer = this.#message.content.slice(this.#answerStart);
+    if (!answer.some((block) => block.type === "text" && block.text.trim() !== "")) {
+      return;
+    }
+    this.#closeBlock();
+    this.#message.content = answer;
   }
 
   #findFailure(exit: Exit.Exit<void, CliProcessError>): CliFailure | undefined {

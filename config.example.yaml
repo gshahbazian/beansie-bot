@@ -40,7 +40,7 @@ discord:
 models:
   default: "google/gemini-4-neon"
 
-  # Used by the nightly memory consolidation job.
+  # Used by the nightly memory consolidation job. CLI models such as "cli-claude/default" work too.
   dream: "anthropic/claude-opus-5-5"
 
   # Overrides by Discord channel ID (quoted) or name. Threads inherit from their parent channel. Defaults to none.

@@ -46,7 +46,7 @@ const lastAnsweredByCli = (messages: ReadonlyArray<Message>) => {
   return last !== undefined && isCliModel(last);
 };
 
-export const cliExtension = Effect.gen(function* () {
+export const cliExtension = Effect.fnUntraced(function* (blocked: ReadonlyMap<string, Error>) {
   const router = yield* BackendRouter;
   const mcp = yield* BeansieMcpService;
   const db = yield* GatewayDb;
@@ -70,9 +70,14 @@ export const cliExtension = Effect.gen(function* () {
   );
 
   const authorizeTurn = hook(GenerationTask, {
-    beforeRequest: ({ messages }) => ({ messages: messages.map(includeCliToolContext) }),
+    beforeRequest: ({ messages }, api, context) => {
+      if (blocked.has(String(api.conversationId))) {
+        return runPromise(Effect.never, { signal: context.abortSignal });
+      }
+      return { messages: messages.map(includeCliToolContext) };
+    },
     beforeProviderRequest: async ({ payload }, api, context) => {
-      if (!Schema.is(CliRequest)(payload)) {
+      if (!Schema.is(CliRequest)(payload) || blocked.has(String(api.conversationId))) {
         return undefined;
       }
       cliConversations.add(String(api.conversationId));

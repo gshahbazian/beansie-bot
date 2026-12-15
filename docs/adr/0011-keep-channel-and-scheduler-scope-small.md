@@ -1,6 +1,7 @@
 # 0011. Keep channel and scheduler scope small
 
-Status: Accepted, amended by [0019](0019-post-a-short-trigger-for-scheduled-jobs.md)  
+Status: Accepted, amended by [0019](0019-post-a-short-trigger-for-scheduled-jobs.md) and [0026](0026-give-each-discord-channel-a-workspace.md)
+
 Date: 2026-12-11
 
 ## Context

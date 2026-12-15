@@ -553,6 +553,11 @@ const SessionsGroupLive = HttpApiBuilder.group(BeansieApi, "sessions", (handlers
         return yield* new InvalidRequest({ message: "text must not be empty" });
       }
       const options = requestId === undefined ? {} : { requestId: `http:${requestId}` };
+      const binding = yield* db.findChannelBySession(sessionId);
+      if (Option.isSome(binding)) {
+        const { parentChannelId, discordChannelId } = binding.value;
+        yield* pi.syncBoundWorkspace(sessionId, parentChannelId ?? discordChannelId);
+      }
       const events = yield* pi.startTurn(sessionId, text, options);
       const collected = yield* Stream.runCollect(events);
       const accepted = collected.find(TurnEvent.$is("Accepted"));

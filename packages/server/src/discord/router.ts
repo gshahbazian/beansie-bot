@@ -11,6 +11,7 @@ import {
   Option,
   Order,
   Schedule,
+  Schema,
   Semaphore,
   Stream,
 } from "effect";
@@ -31,7 +32,7 @@ import {
 import { formatErrorNotice, formatReactionPrompt } from "./format.ts";
 import { ChannelSessions } from "./sessions.ts";
 import { react, retryDelivery, streamTurn } from "./streamer.ts";
-import { DiscordError, DiscordTransport, isUnavailable } from "./transport.ts";
+import { DiscordError, DiscordTransport, isUnavailable, RequestRejected } from "./transport.ts";
 import type { TurnEvent } from "../runtime/pi-durable.ts";
 import type { ChannelSession, DiscordTurn } from "../storage/gateway-db.ts";
 import type { MessageRecord } from "../storage/message-record.ts";
@@ -559,8 +560,8 @@ const makeDiscordRouter = Effect.gen(function* () {
     if (Option.isNone(reacted)) {
       return Option.none<StartedReaction>();
     }
-    const info = yield* pi.getSession(sessionId);
-    const modelId = Option.isSome(info) ? info.value.modelId : null;
+    const channel = yield* transport.fetchChannel(reaction.channelId);
+    const modelId = Option.getOrNull(yield* sessions.syncWorkspace(channel, sessionId));
     const prompt = formatReactionPrompt(reaction.emoji, reacted.value.contentText);
     const events = yield* pi.startTurn(sessionId, prompt);
     return Option.some<StartedReaction>({ sessionId, modelId, events });
@@ -675,6 +676,7 @@ const makeDiscordRouter = Effect.gen(function* () {
       return resumed;
     }
     if (yield* isStillAllowed(message)) {
+      yield* sessions.syncWorkspace(message.channel, target.sessionId);
       return Option.some(yield* startTurn(target));
     }
     yield* sessions.reconcileClaim(message.channel.id, target.sessionId, message.id);
@@ -697,7 +699,17 @@ const makeDiscordRouter = Effect.gen(function* () {
         readmitTurn(message, { message, sessionId, modelId, replyMessageId, generation: null }),
       );
     });
-    const started = yield* retryRecovery(readmit);
+    const started = yield* retryRecovery(readmit).pipe(
+      Effect.tapError((error) => {
+        if (
+          Schema.is(RequestRejected)(error) ||
+          (Schema.is(PiDurableError)(error) && error.operation === "syncBoundWorkspace")
+        ) {
+          return replyFailure(message, error).pipe(Effect.catch(logUnsentNotice));
+        }
+        return Effect.void;
+      }),
+    );
     yield* Deferred.succeed(admitted, undefined);
     if (Option.isSome(started)) {
       yield* deliver(started.value);

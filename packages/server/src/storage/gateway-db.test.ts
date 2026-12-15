@@ -94,6 +94,7 @@ describe("GatewayDb", () => {
         { migrationId: 6 },
         { migrationId: 7 },
         { migrationId: 8 },
+        { migrationId: 9 },
       ],
     });
   });

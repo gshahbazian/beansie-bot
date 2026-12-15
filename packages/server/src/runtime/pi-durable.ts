@@ -55,6 +55,8 @@ import type {
 import type { Scope } from "effect";
 
 import { browseExtension } from "../browse/extension.ts";
+import { ChannelWorkspaces } from "../discord/workspaces.ts";
+import { GatewayDb } from "../storage/gateway-db.ts";
 import { discordExtension } from "../discord/extension.ts";
 import { AppConfig } from "../config.ts";
 import { BeansieMcpService } from "../mcp/service.ts";
@@ -506,14 +508,17 @@ const makePiDurable = Effect.fnUntraced(function* (
   const mcp = yield* BeansieMcpService;
   const runFork = Effect.runForkWith(yield* Effect.context());
 
+  const db = yield* GatewayDb;
+  const workspaces = yield* ChannelWorkspaces;
+  const blocked = new Map<string, PiDurableError>();
   const registry = createRegistry();
   registry.install(createCodingTools());
-  registry.install(yield* cliExtension);
+  registry.install(yield* cliExtension(blocked));
   registry.install(yield* memoryExtension);
   registry.install(yield* t3Extension);
   registry.install(yield* schedulerExtension);
   registry.install(yield* browseExtension);
-  registry.install(discordExtension);
+  registry.install(yield* discordExtension);
 
   const onReport = (report: Report) => {
     runFork(logReport(report));
@@ -526,7 +531,13 @@ const makePiDurable = Effect.fnUntraced(function* (
         {
           models: router.getModels,
           registry,
-          env: (target) => host.executionEnv(target.cwd),
+          env: (target) => {
+            const failure = blocked.get(String(target.conversationId));
+            if (failure !== undefined) {
+              throw failure;
+            }
+            return host.executionEnv(target.cwd);
+          },
           onReport,
           settings: { afterFailedRun: "continue" },
         },
@@ -548,7 +559,6 @@ const makePiDurable = Effect.fnUntraced(function* (
       );
     },
   );
-  harness.resume();
 
   const reportClosed = (error: PiDurableError) =>
     isShuttingDown ? harnessClosed(error.operation, error.cause) : error;
@@ -634,6 +644,40 @@ const makePiDurable = Effect.fnUntraced(function* (
     );
     return String(fork.id);
   });
+
+  const setWorkspace = Effect.fn("PiDurableService.setWorkspace")(function* (
+    sessionId: string,
+    workspace: { readonly cwd: string; readonly instructions: string },
+  ) {
+    const conversation = yield* requireConversation("setWorkspace", sessionId);
+    yield* callHarness("setWorkspace", (context) => conversation.configure(workspace, context));
+  });
+
+  const syncBoundWorkspace = Effect.fnUntraced(
+    function* (sessionId: string, ownerId: string) {
+      const cwd = yield* workspaces.directory({
+        id: ownerId,
+        name: `channel-${ownerId}`,
+        parent: null,
+      });
+      const conversation = yield* requireConversation("syncBoundWorkspace", sessionId);
+      const agent = yield* callHarness("syncBoundWorkspace", (context) =>
+        conversation.agent(context),
+      );
+      if (agent.cwd !== cwd) {
+        yield* setWorkspace(sessionId, { cwd, instructions: yield* workspaces.instructions(cwd) });
+      }
+    },
+    Effect.mapError(
+      (cause) =>
+        new PiDurableError({
+          operation: "syncBoundWorkspace",
+          reason: "turn_failed",
+          message: cause.message,
+          cause,
+        }),
+    ),
+  );
 
   const setModel = Effect.fn("PiDurableService.setModel")(function* (
     sessionId: string,
@@ -843,6 +887,7 @@ const makePiDurable = Effect.fnUntraced(function* (
   const startTurn = Effect.fnUntraced(
     function* (sessionId: string, input: UserInput, options: TurnOptions = {}) {
       const conversation = yield* requireConversation("sendMessage", sessionId);
+      blocked.delete(sessionId);
       const { lastEntryId, views } = yield* watchViews(conversation, "sendMessage").pipe(
         Effect.mapError(reportClosed),
       );
@@ -909,6 +954,10 @@ const makePiDurable = Effect.fnUntraced(function* (
     sessionId: string,
     requestId: string,
   ) {
+    const failure = blocked.get(sessionId);
+    if (failure !== undefined) {
+      return yield* failure;
+    }
     const submission = yield* findTurnSubmission(sessionId, requestId);
     if (Option.isNone(submission)) {
       return Option.none<ResumedTurn>();
@@ -934,6 +983,34 @@ const makePiDurable = Effect.fnUntraced(function* (
       hasActiveWork(conversation.value, context),
     );
   });
+
+  const bindings = yield* db.listChannelSessions();
+  const owners = new Map(
+    bindings.map((binding) => [
+      binding.discordChannelId,
+      binding.parentChannelId ?? binding.discordChannelId,
+    ]),
+  );
+  const candidates = new Map(
+    bindings.map((binding) => [binding.sessionId, binding.discordChannelId]),
+  );
+  for (const turn of yield* db.listUnfinishedTurns()) {
+    candidates.set(turn.sessionId, turn.discordChannelId);
+  }
+  for (const [sessionId, channelId] of candidates) {
+    if (yield* isSessionBusy(sessionId)) {
+      yield* syncBoundWorkspace(sessionId, owners.get(channelId) ?? channelId).pipe(
+        Effect.catch((error) => {
+          blocked.set(sessionId, error);
+          return Effect.logError("Cannot resume channel workspace", errorForLog(error));
+        }),
+      );
+    }
+  }
+  harness.resume();
+  for (const sessionId of blocked.keys()) {
+    yield* abortTurn(sessionId);
+  }
 
   const appendPassiveUserMessage = Effect.fn("PiDurableService.appendPassiveUserMessage")(
     function* (sessionId: string, input: UserInput, { requestId }: PassiveOptions) {
@@ -1070,6 +1147,8 @@ const makePiDurable = Effect.fnUntraced(function* (
   return {
     createSession,
     forkSession,
+    syncBoundWorkspace,
+    setWorkspace,
     setModel,
     startTurn,
     findTurnSubmission,
@@ -1124,6 +1203,14 @@ export class PiDurableService extends Context.Service<
       entryId: string,
       options?: ForkSessionOptions,
     ) => Effect.Effect<string, PiDurableError | BackendError>;
+    readonly syncBoundWorkspace: (
+      sessionId: string,
+      ownerId: string,
+    ) => Effect.Effect<void, PiDurableError>;
+    readonly setWorkspace: (
+      sessionId: string,
+      workspace: { readonly cwd: string; readonly instructions: string },
+    ) => Effect.Effect<void, PiDurableError>;
     readonly setModel: (
       sessionId: string,
       modelId: string,
@@ -1175,7 +1262,9 @@ export class PiDurableService extends Context.Service<
   }
 >()("@beansie/server/runtime/PiDurableService") {
   static readonly layerStorage = (openStorage: Effect.Effect<Storage, PiDurableError>) =>
-    Layer.effect(PiDurableService, makePiDurable(openStorage));
+    Layer.effect(PiDurableService, makePiDurable(openStorage)).pipe(
+      Layer.provide(ChannelWorkspaces.layer),
+    );
 
   static readonly layerFile = (filename: string) =>
     PiDurableService.layerStorage(attempt("openStorage", () => openNodeSqliteStorage(filename)));

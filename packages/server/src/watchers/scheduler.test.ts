@@ -281,7 +281,7 @@ describe("SchedulerService", () => {
 
   it("runs a due job in a fresh thread through a full turn and records real outcomes", async () => {
     const program = Effect.gen(function* () {
-      const { discord, faux, layer } = yield* setupDiscord();
+      const { baseDir, discord, faux, layer } = yield* setupDiscord();
       const general = discord.addChannel("general");
       const ops = discord.addChannel("ops");
       const failure = fauxAssistantMessage("", { stopReason: "error", errorMessage: "boom" });
@@ -314,7 +314,10 @@ describe("SchedulerService", () => {
         const record = yield* Effect.flatMap(GatewayDb, (db) =>
           db.getMessageByDiscordId(trigger?.id ?? ""),
         );
-        expect(Option.getOrThrow(record).contentText).toBe("Summarize what changed overnight");
+        const triggerRecord = Option.getOrThrow(record);
+        expect(triggerRecord.contentText).toBe("Summarize what changed overnight");
+        const session = yield* PiDurableService.use((pi) => pi.getSession(triggerRecord.sessionId));
+        expect(Option.getOrThrow(session).cwd).toBe(`${baseDir}/data/channels/general`);
         expect(yield* getBinding(thread ?? general)).toMatchObject({
           kind: "scheduled",
           modelOverride: "faux/large",

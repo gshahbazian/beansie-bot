@@ -6,16 +6,18 @@ import { errorForLog } from "../logging.ts";
 import { BackendRouter, formatModelId } from "../runtime/models.ts";
 import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
-import { RequestRejected } from "./transport.ts";
+import { DiscordTransport, RequestRejected } from "./transport.ts";
+import { ChannelWorkspaces } from "./workspaces.ts";
 import type { BackendError } from "../runtime/models.ts";
 import type { PiDurableError } from "../runtime/pi-durable.ts";
 import type { ChannelSession, DbError } from "../storage/gateway-db.ts";
 import type { MessageRecord } from "../storage/message-record.ts";
 import type { DiscordChannel } from "./transport.ts";
+import type { FreshTarget } from "./workspaces.ts";
 
 export const STILL_WORKING = "Still working on that message. Send this again once it finishes.";
 
-export type SessionError = BackendError | DbError | PiDurableError;
+export type SessionError = BackendError | DbError | PiDurableError | RequestRejected;
 
 export interface EffectiveModel {
   readonly modelId: string;
@@ -26,12 +28,6 @@ export interface ResolvedSession {
   readonly binding: ChannelSession;
   readonly modelId: string;
   readonly isNewFork: boolean;
-}
-
-export interface FreshTarget {
-  readonly id?: string;
-  readonly name: string;
-  readonly parent: Pick<NonNullable<DiscordChannel["parent"]>, "id" | "name"> | null;
 }
 
 export interface PreparedSession {
@@ -48,6 +44,21 @@ const makeChannelSessions = Effect.gen(function* () {
   const db = yield* GatewayDb;
   const pi = yield* PiDurableService;
   const backends = yield* BackendRouter;
+  const workspaces = yield* ChannelWorkspaces;
+  const transport = yield* DiscordTransport;
+  const resolveTarget = Effect.fnUntraced(function* (target: FreshTarget) {
+    if (target.parent?.name !== null || Option.isSome(yield* db.getWorkspace(target.parent.id))) {
+      return target;
+    }
+    const parent = yield* transport
+      .fetchChannel(target.parent.id)
+      .pipe(Effect.mapError((error) => new RequestRejected({ message: error.message })));
+    return { ...target, parent };
+  });
+  const directory = (target: FreshTarget) =>
+    resolveTarget(target).pipe(Effect.flatMap(workspaces.directory));
+  const prepare = (target: FreshTarget) =>
+    resolveTarget(target).pipe(Effect.flatMap(workspaces.prepare));
   const locks = new Map<string, Semaphore.Semaphore>();
 
   const withLock = <A, E, R>(channelId: string, effect: Effect.Effect<A, E, R>) =>
@@ -133,6 +144,7 @@ const makeChannelSessions = Effect.gen(function* () {
     modelOverride: string | null,
   ) {
     const sessionId = yield* pi.createSession({
+      ...(yield* prepare(target)),
       sessionModelOverride: modelOverride,
       channelName: modelKey(target),
     });
@@ -154,8 +166,12 @@ const makeChannelSessions = Effect.gen(function* () {
       kind: kind ?? (channel.type === ChannelType.GuildText ? "channel" : "fresh"),
     });
 
-  const prepareFork = Effect.fnUntraced(function* (source: MessageRecord) {
-    const sessionId = yield* pi.forkSession(source.sessionId, source.entryId);
+  const prepareFork = Effect.fnUntraced(function* (channel: DiscordChannel, source: MessageRecord) {
+    const sessionId = yield* pi.forkSession(
+      source.sessionId,
+      source.entryId,
+      yield* prepare(channel),
+    );
     const info = yield* pi.getSession(sessionId);
     return {
       source,
@@ -190,16 +206,29 @@ const makeChannelSessions = Effect.gen(function* () {
   const bindUnbound = Effect.fnUntraced(function* (channel: DiscordChannel) {
     const source = yield* findForkSource(channel);
     if (Option.isSome(source)) {
-      const binding = yield* bindFork(channel, yield* prepareFork(source.value));
+      const binding = yield* bindFork(channel, yield* prepareFork(channel, source.value));
       return { binding, isNewFork: true };
     }
     const binding = yield* bindFresh(channel, yield* prepareFresh(channel, null));
     return { binding, isNewFork: false };
   });
 
-  const syncModel = Effect.fnUntraced(function* (binding: ChannelSession, modelId: string) {
-    const info = yield* pi.getSession(binding.sessionId);
-    if (Option.exists(info, (session) => session.modelId !== modelId)) {
+  const syncWorkspace = Effect.fnUntraced(function* (channel: DiscordChannel, sessionId: string) {
+    const cwd = yield* directory(channel);
+    const info = yield* pi.getSession(sessionId);
+    if (Option.exists(info, (session) => session.cwd !== cwd)) {
+      yield* pi.setWorkspace(sessionId, { cwd, instructions: yield* workspaces.instructions(cwd) });
+    }
+    return Option.map(info, ({ modelId }) => modelId);
+  });
+
+  const syncSession = Effect.fnUntraced(function* (
+    channel: DiscordChannel,
+    binding: ChannelSession,
+    modelId: string,
+  ) {
+    const current = yield* syncWorkspace(channel, binding.sessionId);
+    if (Option.exists(current, (id) => id !== modelId)) {
       yield* pi.setModel(binding.sessionId, modelId);
     }
   });
@@ -210,7 +239,7 @@ const makeChannelSessions = Effect.gen(function* () {
       ? { binding: existing.value, isNewFork: false }
       : yield* bindUnbound(channel);
     const { modelId } = yield* effectiveModel(channel, binding.modelOverride);
-    yield* syncModel(binding, modelId);
+    yield* syncSession(channel, binding, modelId);
     return { binding, modelId, isNewFork };
   });
 
@@ -226,12 +255,14 @@ const makeChannelSessions = Effect.gen(function* () {
     const binding = Option.isSome(existing)
       ? existing.value
       : (yield* bindUnbound(channel)).binding;
+    yield* syncSession(channel, binding, model.modelId);
     yield* db.setModelOverride(channel.id, modelOverride);
-    yield* syncModel(binding, model.modelId);
     return model;
   });
 
   return {
+    directory,
+    syncWorkspace,
     withLock,
     flushPassiveNotes,
     reconcileClaim,
@@ -248,6 +279,13 @@ const makeChannelSessions = Effect.gen(function* () {
 export class ChannelSessions extends Context.Service<
   ChannelSessions,
   {
+    readonly directory: (
+      channel: DiscordChannel,
+    ) => Effect.Effect<string, DbError | RequestRejected>;
+    readonly syncWorkspace: (
+      channel: DiscordChannel,
+      sessionId: string,
+    ) => Effect.Effect<Option.Option<string | null>, SessionError>;
     readonly withLock: <A, E, R>(
       channelId: string,
       effect: Effect.Effect<A, E, R>,
@@ -265,13 +303,11 @@ export class ChannelSessions extends Context.Service<
       channel: FreshTarget,
       modelOverride: string | null,
     ) => Effect.Effect<EffectiveModel, BackendError>;
-    readonly resolve: (
-      channel: DiscordChannel,
-    ) => Effect.Effect<ResolvedSession, SessionError | RequestRejected>;
+    readonly resolve: (channel: DiscordChannel) => Effect.Effect<ResolvedSession, SessionError>;
     readonly setModelOverride: (
       channel: DiscordChannel,
       modelOverride: string | null,
-    ) => Effect.Effect<EffectiveModel, SessionError | RequestRejected>;
+    ) => Effect.Effect<EffectiveModel, SessionError>;
     readonly prepareFresh: (
       target: FreshTarget,
       modelOverride: string | null,
@@ -281,12 +317,17 @@ export class ChannelSessions extends Context.Service<
       session: PreparedSession,
       kind?: ChannelSession["kind"],
     ) => Effect.Effect<ChannelSession, DbError>;
-    readonly prepareFork: (source: MessageRecord) => Effect.Effect<PreparedFork, SessionError>;
+    readonly prepareFork: (
+      channel: DiscordChannel,
+      source: MessageRecord,
+    ) => Effect.Effect<PreparedFork, SessionError>;
     readonly bindFork: (
       channel: DiscordChannel,
       fork: PreparedFork,
     ) => Effect.Effect<ChannelSession, DbError>;
   }
 >()("@beansie/server/discord/ChannelSessions") {
-  static readonly layer = Layer.effect(ChannelSessions, makeChannelSessions);
+  static readonly layer = Layer.effect(ChannelSessions, makeChannelSessions).pipe(
+    Layer.provide(ChannelWorkspaces.layer),
+  );
 }

@@ -196,6 +196,16 @@ const dropDefaultProjectPath = Effect.gen(function* () {
   yield* sql`ALTER TABLE channel_sessions DROP COLUMN default_project_path`;
 });
 
+const createChannelWorkspaces = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    CREATE TABLE channel_workspaces (
+      discord_channel_id TEXT PRIMARY KEY NOT NULL,
+      directory TEXT UNIQUE NOT NULL
+    )
+  `;
+});
+
 export const runGatewayMigrations = SqliteMigrator.run({
   loader: SqliteMigrator.fromRecord({
     "0001_create_sessions_and_messages": createSessionsAndMessages,
@@ -206,5 +216,6 @@ export const runGatewayMigrations = SqliteMigrator.run({
     "0006_create_scheduled_jobs": createScheduledJobs,
     "0007_create_passive_notes": createPassiveNotes,
     "0008_drop_default_project_path": dropDefaultProjectPath,
+    "0009_create_channel_workspaces": createChannelWorkspaces,
   }),
 });

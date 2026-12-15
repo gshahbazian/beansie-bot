@@ -12,6 +12,7 @@ import {
   String as Str,
 } from "effect";
 import { SqlClient, SqlSchema } from "effect/sql";
+import type { PlatformError } from "effect";
 import type { SqlError } from "effect/sql";
 
 import { AppConfig } from "../config.ts";
@@ -238,6 +239,45 @@ const isFtsSyntaxError = (error: SqlError.SqlError) => {
 
 const makeGatewayDb = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+
+  const findWorkspace = SqlSchema.findOneOption({
+    Request: DiscordId,
+    Result: Schema.Struct({ directory: Schema.NonEmptyString }),
+    execute: (id) => sql`SELECT directory FROM channel_workspaces WHERE discord_channel_id = ${id}`,
+  });
+
+  const getWorkspace = (id: string) =>
+    findWorkspace(id).pipe(
+      Effect.map(Option.map(({ directory }) => directory)),
+      toDbError("getWorkspace"),
+    );
+
+  const reserveWorkspace = (
+    id: string,
+    directory: string,
+    create: Effect.Effect<void, PlatformError.PlatformError>,
+  ) =>
+    sql
+      .withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql`
+            INSERT INTO channel_workspaces (discord_channel_id, directory) VALUES (${id}, ${directory})
+            ON CONFLICT DO NOTHING RETURNING directory
+          `;
+          if (rows.length === 0) {
+            return false;
+          }
+          yield* create;
+          return true;
+        }),
+      )
+      .pipe(
+        Effect.catchTag("SqlError", (cause) =>
+          Effect.fail(
+            new DbError({ operation: "reserveWorkspace", message: cause.message, cause }),
+          ),
+        ),
+      );
 
   const findChannelSession = SqlSchema.findOneOption({
     Request: DiscordId,
@@ -1215,6 +1255,8 @@ const makeGatewayDb = Effect.gen(function* () {
 
   return {
     ping,
+    getWorkspace,
+    reserveWorkspace,
     getChannelSession,
     upsertChannelSession,
     setModelOverride,
@@ -1301,6 +1343,12 @@ export class GatewayDb extends Context.Service<
   GatewayDb,
   {
     readonly ping: () => Effect.Effect<void, DbError>;
+    readonly getWorkspace: (id: string) => Effect.Effect<Option.Option<string>, DbError>;
+    readonly reserveWorkspace: (
+      id: string,
+      directory: string,
+      create: Effect.Effect<void, PlatformError.PlatformError>,
+    ) => Effect.Effect<boolean, DbError | PlatformError.PlatformError>;
     readonly getChannelSession: (
       discordChannelId: string,
     ) => Effect.Effect<Option.Option<ChannelSession>, DbError>;

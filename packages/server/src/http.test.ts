@@ -362,6 +362,12 @@ describe("beansie-bot HTTP API", () => {
         json: { ok: true },
       });
 
+      expect(
+        (yield* call("POST", `/sessions/${sessionId}/messages`, { text: "bound" })).status,
+      ).toBe(200);
+      expect(Option.getOrThrow(yield* pi.getSession(sessionId)).cwd).toContain(
+        `/channels/channel-${CHANNEL}`,
+      );
       expect((yield* call("GET", "/sessions/999999")).status).toBe(404);
       expect((yield* call("POST", "/sessions/999999/stop")).status).toBe(404);
       expect(

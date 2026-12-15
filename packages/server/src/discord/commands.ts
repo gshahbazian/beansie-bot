@@ -27,7 +27,6 @@ import { DreamService, formatDreamFailure, formatDreamReply } from "../memory/dr
 import { getPrompt } from "../prompts.ts";
 import { renderHistory } from "../runtime/cli-providers/shared.ts";
 import { completeText } from "../runtime/complete-text.ts";
-import { HostEnvironment } from "../runtime/host-env.ts";
 import { BackendRouter, formatModelId } from "../runtime/models.ts";
 import { PiDurableService } from "../runtime/pi-durable.ts";
 import { GatewayDb } from "../storage/gateway-db.ts";
@@ -395,7 +394,6 @@ const optionalOption = (request: CommandRequest, name: string) => {
 
 const makeDiscordCommands = Effect.gen(function* () {
   const { discord } = yield* AppConfig;
-  const { defaultCwd } = yield* HostEnvironment;
   const db = yield* GatewayDb;
   const pi = yield* PiDurableService;
   const backends = yield* BackendRouter;
@@ -479,7 +477,7 @@ const makeDiscordCommands = Effect.gen(function* () {
     }
 
     const source = yield* findForkSource(channel, request.getOption("message_id"));
-    const fork = yield* sessions.prepareFork(source);
+    const fork = yield* sessions.prepareFork(channel, source);
     const name =
       formatThreadName(request.getOption("name") ?? "") ||
       formatThreadName(`Fork: ${source.contentText}`);
@@ -765,14 +763,15 @@ const makeDiscordCommands = Effect.gen(function* () {
         ];
       },
     });
-    const { cwd, state } = Option.match(session, {
-      onNone: () => ({ cwd: defaultCwd, state: "idle" }),
-      onSome: (info) => ({ cwd: info.cwd, state: info.busy ? "busy" : "idle" }),
-    });
+    const directory = yield* sessions.directory(channel).pipe(
+      Effect.map((cwd) => `\`${cwd}\``),
+      Effect.catchTag("RequestRejected", ({ message }) => Effect.succeed(message)),
+    );
+    const state = Option.exists(session, (info) => info.busy) ? "busy" : "idle";
     const lines = [
       ...bindingLines,
       `**Model:** \`${modelId}\` (${source})`,
-      `**Directory:** \`${cwd}\``,
+      `**Directory:** ${directory}`,
       `**State:** ${state}`,
       `**Uptime:** ${uptime}`,
       `**Gateway ping:** ${pingMs === undefined ? "unknown" : `${pingMs} ms`}`,

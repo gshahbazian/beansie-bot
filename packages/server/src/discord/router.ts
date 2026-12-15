@@ -31,15 +31,33 @@ import {
 } from "./attachments.ts";
 import { formatErrorNotice, formatReactionPrompt } from "./format.ts";
 import { ChannelSessions } from "./sessions.ts";
-import { react, retryDelivery, streamTurn } from "./streamer.ts";
+import { react, retryDelivery, streamTurn, withReplyTo } from "./streamer.ts";
 import { DiscordError, DiscordTransport, isUnavailable, RequestRejected } from "./transport.ts";
 import type { TurnEvent } from "../runtime/pi-durable.ts";
 import type { ChannelSession, DiscordTurn } from "../storage/gateway-db.ts";
 import type { MessageRecord } from "../storage/message-record.ts";
-import type { DeliveredReply, ReplyTurn, TurnRecorder } from "./streamer.ts";
-import type { FetchedMessage, InboundMessage, InboundReaction, TurnMessage } from "./transport.ts";
+import type { DeliveredReply, MessageTarget, ReplyTurn, TurnRecorder } from "./streamer.ts";
+import type {
+  DiscordChannel,
+  FetchedMessage,
+  InboundMessage,
+  InboundReaction,
+  TurnMessage,
+} from "./transport.ts";
 
 export type ConnectionState = "connected" | "reconnecting";
+
+export interface TurnDelivery {
+  readonly replyTo: string | null;
+  readonly statusTarget: MessageTarget | null;
+  readonly catchUp: boolean;
+}
+
+const defaultDelivery = (message: TurnMessage): TurnDelivery => ({
+  replyTo: message.id,
+  statusTarget: { channelId: message.channel.id, messageId: message.id },
+  catchUp: true,
+});
 
 export type RunOutcome =
   | "completed"
@@ -57,6 +75,7 @@ interface TurnTarget {
   readonly modelId: string | null;
   readonly replyMessageId: string | null;
   readonly generation: number | null;
+  readonly delivery: TurnDelivery;
 }
 
 interface StartedTurn extends TurnTarget {
@@ -67,6 +86,12 @@ interface StartedReaction {
   readonly sessionId: string;
   readonly modelId: string | null;
   readonly events: Stream.Stream<TurnEvent, PiDurableError>;
+}
+
+interface RecoveredTurn {
+  readonly message: TurnMessage;
+  readonly fetched: FetchedMessage | null;
+  readonly delivery: TurnDelivery;
 }
 
 type Admission = Data.TaggedEnum<{
@@ -197,9 +222,13 @@ const makeDiscordRouter = Effect.gen(function* () {
       createdAt: DateTime.makeUnsafe(message.createdTimestamp),
     });
 
-  const advanceCursor = (message: TurnMessage, turnGeneration: number | null) => {
+  const advanceCursor = (
+    message: TurnMessage,
+    turnGeneration: number | null,
+    shouldCatchUp: boolean,
+  ) => {
     const channelId = message.channel.id;
-    if (turnGeneration === null) {
+    if (turnGeneration === null || !shouldCatchUp) {
       return Effect.void;
     }
     const isCaughtUp = () => caughtUpChannels.has(channelId) && generation === turnGeneration;
@@ -223,6 +252,7 @@ const makeDiscordRouter = Effect.gen(function* () {
     message,
     sessionId,
     generation: turnGeneration,
+    delivery,
   }: TurnTarget): TurnRecorder => {
     return {
       accepted: (entryId: string) =>
@@ -232,7 +262,7 @@ const makeDiscordRouter = Effect.gen(function* () {
             Effect.logWarning("Could not settle claimed conversation notes", errorForLog(error)),
           ),
           Effect.andThen(recordUserMessage(message, sessionId, entryId)),
-          Effect.andThen(advanceCursor(message, turnGeneration)),
+          Effect.andThen(advanceCursor(message, turnGeneration, delivery.catchUp)),
         ),
       replyCreated: (replyMessageId: string) => db.setTurnReply(message.id, replyMessageId),
       replyDelivered: recordReply(message.channel.id, sessionId),
@@ -245,11 +275,15 @@ const makeDiscordRouter = Effect.gen(function* () {
     replyDelivered: recordReply(channelId, sessionId),
   });
 
-  const replyFailure = Effect.fnUntraced(function* (message: TurnMessage, error: Error) {
+  const replyFailure = Effect.fnUntraced(function* (
+    message: TurnMessage,
+    delivery: TurnDelivery,
+    error: Error,
+  ) {
     yield* Effect.logError("Discord turn could not start", errorForLog(error));
-    const notice = { content: formatErrorNotice(error.message), replyTo: message.id };
+    const notice = withReplyTo({ content: formatErrorNotice(error.message) }, delivery.replyTo);
     yield* retryDelivery(transport.sendMessage(message.channel.id, notice));
-    yield* react({ channelId: message.channel.id, messageId: message.id }, "failed");
+    yield* react(delivery.statusTarget, "failed");
   });
 
   const resumeSubmittedTurn = Effect.fnUntraced(function* (target: TurnTarget) {
@@ -387,14 +421,20 @@ const makeDiscordRouter = Effect.gen(function* () {
       ),
   );
 
-  const admit = Effect.fnUntraced(function* (message: TurnMessage, turnGeneration: number) {
+  const admit = Effect.fnUntraced(function* (
+    message: TurnMessage,
+    turnGeneration: number,
+    delivery: TurnDelivery,
+  ) {
     if ((yield* isIngested(message)) || (yield* repairPassiveRecord(message))) {
       return Admission.Skipped();
     }
     yield* checkAttachmentLimits(message);
     const { binding, modelId, isNewFork } = yield* sessions.resolve(message.channel);
     const { sessionId } = binding;
-    yield* catchUp(binding, message, turnGeneration);
+    if (delivery.catchUp) {
+      yield* catchUp(binding, message, turnGeneration);
+    }
     const isNew = yield* db.admitTurn({
       discordMessageId: message.id,
       discordChannelId: message.channel.id,
@@ -405,7 +445,7 @@ const makeDiscordRouter = Effect.gen(function* () {
     }
 
     if (isNewFork) {
-      yield* react({ channelId: message.channel.id, messageId: message.id }, "forked");
+      yield* react(delivery.statusTarget, "forked");
     }
     const target = {
       message,
@@ -413,6 +453,7 @@ const makeDiscordRouter = Effect.gen(function* () {
       modelId,
       replyMessageId: null,
       generation: turnGeneration,
+      delivery,
     };
     return yield* startTurn(target).pipe(
       Effect.map((turn) => Admission.Started({ turn })),
@@ -424,8 +465,8 @@ const makeDiscordRouter = Effect.gen(function* () {
     );
   });
 
-  const failTurn = (message: TurnMessage, error: Error) =>
-    replyFailure(message, error).pipe(
+  const failTurn = (message: TurnMessage, delivery: TurnDelivery, error: Error) =>
+    replyFailure(message, delivery, error).pipe(
       Effect.catchIf(isUnavailable, () => Effect.void),
       Effect.catch(logUnsentNotice),
       Effect.andThen(db.completeTurn(message.id, "failed")),
@@ -436,7 +477,7 @@ const makeDiscordRouter = Effect.gen(function* () {
 
   const deliver = Effect.fnUntraced(
     function* (turn: StartedTurn) {
-      const { message, modelId } = turn;
+      const { message, modelId, delivery } = turn;
       yield* Effect.annotateCurrentSpan({
         "beansie.session_id": turn.sessionId,
         "beansie.model": modelId ?? "unknown",
@@ -445,7 +486,8 @@ const makeDiscordRouter = Effect.gen(function* () {
       const [duration, outcome] = yield* streamReply(
         {
           channelId: message.channel.id,
-          messageId: message.id,
+          replyTo: delivery.replyTo,
+          statusTarget: delivery.statusTarget,
           replyMessageId: turn.replyMessageId,
           events: turn.events.pipe(
             Stream.tapError(() =>
@@ -485,35 +527,37 @@ const makeDiscordRouter = Effect.gen(function* () {
   const runTurnWithGeneration = (
     message: TurnMessage,
     turnGeneration: number,
+    delivery: TurnDelivery,
   ): Effect.Effect<RunOutcome> =>
     Effect.gen(function* () {
       yield* hasRecovered.await;
       const admission = yield* sessions.withLock(
         message.channel.id,
-        admit(message, turnGeneration),
+        admit(message, turnGeneration, delivery),
       );
       return yield* Admission.$match(admission, {
         Skipped: () => settleAs("skipped"),
         Interrupted: () => settleAs("interrupted"),
         Started: ({ turn }) => deliver(turn),
         Failed: ({ sessionId, error }) =>
-          failTurn(message, error).pipe(
+          failTurn(message, delivery, error).pipe(
             Effect.andThen(settleAs("failed")),
             Effect.annotateLogs({ sessionId }),
           ),
       });
     }).pipe(
       Effect.scoped,
-      Effect.catchTag("RequestRejected", (rejection) =>
-        transport
-          .sendMessage(message.channel.id, { content: rejection.message, replyTo: message.id })
-          .pipe(Effect.catch(logUnsentNotice), Effect.andThen(settleAs("rejected"))),
-      ),
+      Effect.catchTag("RequestRejected", (rejection) => {
+        const notice = withReplyTo({ content: rejection.message }, delivery.replyTo);
+        return transport
+          .sendMessage(message.channel.id, notice)
+          .pipe(Effect.catch(logUnsentNotice), Effect.andThen(settleAs("rejected")));
+      }),
       Effect.catch((error) => {
         if (isShutdown(error)) {
           return settleAs("interrupted");
         }
-        return replyFailure(message, error).pipe(
+        return replyFailure(message, delivery, error).pipe(
           Effect.catch(logUnsentNotice),
           Effect.andThen(settleAs("failed")),
         );
@@ -523,9 +567,9 @@ const makeDiscordRouter = Effect.gen(function* () {
       turnSpan(message.id, message.channel.id, false),
     );
 
-  const runTurnWithOutcome = (message: TurnMessage) =>
+  const runTurnWithOutcome = (message: TurnMessage, delivery?: TurnDelivery) =>
     Effect.flatMap(connectionLock.withPermits(1)(Effect.sync(() => generation)), (turnGeneration) =>
-      runTurnWithGeneration(message, turnGeneration),
+      runTurnWithGeneration(message, turnGeneration, delivery ?? defaultDelivery(message)),
     );
 
   const runTurn = (message: TurnMessage) => Effect.asVoid(runTurnWithOutcome(message));
@@ -544,7 +588,10 @@ const makeDiscordRouter = Effect.gen(function* () {
       yield* Effect.logDebug("Ignoring a Discord message replayed while reconnecting");
       return;
     }
-    yield* Effect.asVoid(runTurnWithGeneration({ ...message, channel }, turnGeneration.value));
+    const turnMessage = { ...message, channel };
+    yield* Effect.asVoid(
+      runTurnWithGeneration(turnMessage, turnGeneration.value, defaultDelivery(turnMessage)),
+    );
   });
 
   const admitReaction = Effect.fnUntraced(function* (reaction: InboundReaction) {
@@ -580,7 +627,13 @@ const makeDiscordRouter = Effect.gen(function* () {
       });
       const [duration, outcome] = yield* Effect.timed(
         streamReply(
-          { channelId, messageId, replyMessageId: null, events },
+          {
+            channelId,
+            replyTo: messageId,
+            statusTarget: { channelId, messageId },
+            replyMessageId: null,
+            events,
+          },
           reactionRecorder(channelId, sessionId),
         ),
       );
@@ -637,27 +690,34 @@ const makeDiscordRouter = Effect.gen(function* () {
       }),
     );
 
+  const completeDeletedTurn = (turn: DiscordTurn, reason: string) =>
+    Effect.logWarning(reason).pipe(
+      Effect.andThen(
+        sessions.reconcileClaim(turn.discordChannelId, turn.sessionId, turn.discordMessageId),
+      ),
+      Effect.andThen(db.completeTurn(turn.discordMessageId, "message_deleted")),
+    );
+
   const fetchTurnMessage = (turn: DiscordTurn) =>
     retryRecovery(transport.fetchMessage(turn.discordChannelId, turn.discordMessageId)).pipe(
       Effect.asSome,
       Effect.catchIf(isUnavailable, () =>
-        Effect.logWarning("Skipping an unfinished turn: its message is gone").pipe(
-          Effect.andThen(
-            sessions.reconcileClaim(turn.discordChannelId, turn.sessionId, turn.discordMessageId),
-          ),
-          Effect.andThen(db.completeTurn(turn.discordMessageId, "message_deleted")),
+        completeDeletedTurn(turn, "Skipping an unfinished turn: its message is gone").pipe(
           Effect.as(Option.none<FetchedMessage>()),
         ),
       ),
     );
 
-  const withScheduledPrompt = Effect.fnUntraced(function* (message: FetchedMessage) {
-    const job = yield* retryRecovery(db.getScheduledJobByMessage(message.id));
-    if (Option.isNone(job)) {
-      return message;
-    }
-    return { ...message, content: job.value.prompt };
-  });
+  const fetchScheduledChannel = (turn: DiscordTurn) =>
+    retryRecovery(transport.fetchChannel(turn.discordChannelId)).pipe(
+      Effect.asSome,
+      Effect.catchIf(isUnavailable, () =>
+        completeDeletedTurn(
+          turn,
+          "Skipping an unfinished scheduled turn: its channel is gone",
+        ).pipe(Effect.as(Option.none<DiscordChannel>())),
+      ),
+    );
 
   const isStillAllowed = Effect.fnUntraced(function* (message: FetchedMessage) {
     const isForkPrompt = message.author.id === (yield* transport.botUserId);
@@ -670,24 +730,29 @@ const makeDiscordRouter = Effect.gen(function* () {
     );
   });
 
-  const readmitTurn = Effect.fnUntraced(function* (message: FetchedMessage, target: TurnTarget) {
+  const readmitTurn = Effect.fnUntraced(function* (
+    fetched: FetchedMessage | null,
+    target: TurnTarget,
+  ) {
     const resumed = yield* resumeSubmittedTurn(target);
     if (Option.isSome(resumed)) {
       return resumed;
     }
-    if (yield* isStillAllowed(message)) {
-      yield* sessions.syncWorkspace(message.channel, target.sessionId);
+    if (fetched === null || (yield* isStillAllowed(fetched))) {
+      yield* sessions.syncWorkspace(target.message.channel, target.sessionId);
       return Option.some(yield* startTurn(target));
     }
-    yield* sessions.reconcileClaim(message.channel.id, target.sessionId, message.id);
+    yield* sessions.reconcileClaim(target.message.channel.id, target.sessionId, target.message.id);
     yield* Effect.logWarning("Skipping an unfinished turn: its message is no longer allowed");
-    yield* db.completeTurn(message.id, "disallowed");
+    yield* db.completeTurn(target.message.id, "disallowed");
     return Option.none<StartedTurn>();
   });
 
   const resumeTurn = Effect.fnUntraced(function* (
     turn: DiscordTurn,
-    message: FetchedMessage,
+    message: TurnMessage,
+    fetched: FetchedMessage | null,
+    delivery: TurnDelivery,
     admitted: Deferred.Deferred<void>,
   ) {
     const { sessionId, replyMessageId } = turn;
@@ -696,7 +761,14 @@ const makeDiscordRouter = Effect.gen(function* () {
       const modelId = Option.isSome(info) ? info.value.modelId : null;
       return yield* sessions.withLock(
         message.channel.id,
-        readmitTurn(message, { message, sessionId, modelId, replyMessageId, generation: null }),
+        readmitTurn(fetched, {
+          message,
+          sessionId,
+          modelId,
+          replyMessageId,
+          generation: null,
+          delivery,
+        }),
       );
     });
     const started = yield* retryRecovery(readmit).pipe(
@@ -705,7 +777,7 @@ const makeDiscordRouter = Effect.gen(function* () {
           Schema.is(RequestRejected)(error) ||
           (Schema.is(PiDurableError)(error) && error.operation === "syncBoundWorkspace")
         ) {
-          return replyFailure(message, error).pipe(Effect.catch(logUnsentNotice));
+          return replyFailure(message, delivery, error).pipe(Effect.catch(logUnsentNotice));
         }
         return Effect.void;
       }),
@@ -732,15 +804,59 @@ const makeDiscordRouter = Effect.gen(function* () {
     );
   };
 
+  const alertStatusTarget = (messageId: string): MessageTarget | null => {
+    if (discord.alertsChannelId === undefined) {
+      return null;
+    }
+    return { channelId: discord.alertsChannelId, messageId };
+  };
+
+  const resolveRecovery = Effect.fnUntraced(function* (turn: DiscordTurn) {
+    const scheduled = yield* retryRecovery(db.getScheduledJobByMessage(turn.discordMessageId));
+    if (Option.isSome(scheduled)) {
+      const channel = yield* fetchScheduledChannel(turn);
+      if (Option.isNone(channel)) {
+        return Option.none<RecoveredTurn>();
+      }
+      const message: TurnMessage = {
+        id: turn.discordMessageId,
+        channel: channel.value,
+        content: scheduled.value.prompt,
+        createdTimestamp: DateTime.toEpochMillis(
+          scheduled.value.lastRunAt ?? scheduled.value.updatedAt,
+        ),
+        attachments: [],
+      };
+      return Option.some<RecoveredTurn>({
+        message,
+        fetched: null,
+        delivery: {
+          replyTo: null,
+          statusTarget: alertStatusTarget(turn.discordMessageId),
+          catchUp: false,
+        },
+      });
+    }
+    const fetched = yield* fetchTurnMessage(turn);
+    if (Option.isNone(fetched)) {
+      return Option.none<RecoveredTurn>();
+    }
+    return Option.some<RecoveredTurn>({
+      message: fetched.value,
+      fetched: fetched.value,
+      delivery: defaultDelivery(fetched.value),
+    });
+  });
+
   const recoverTurn = (turn: DiscordTurn) =>
     Effect.gen(function* () {
-      const fetched = yield* fetchTurnMessage(turn);
-      if (Option.isNone(fetched)) {
+      const resolved = yield* resolveRecovery(turn);
+      if (Option.isNone(resolved)) {
         return;
       }
-      const message = yield* withScheduledPrompt(fetched.value);
+      const { message, fetched, delivery } = resolved.value;
       const admitted = yield* Deferred.make<void>();
-      yield* resumeTurn(turn, message, admitted).pipe(
+      yield* resumeTurn(turn, message, fetched, delivery, admitted).pipe(
         Effect.catch(abandonTurn(turn, "Could not resume an unfinished turn")),
         turnSpan(turn.discordMessageId, turn.discordChannelId, true),
         Effect.ensuring(Deferred.succeed(admitted, undefined)),
@@ -785,7 +901,10 @@ export class DiscordRouter extends Context.Service<
     readonly handleMessage: (message: InboundMessage) => Effect.Effect<void>;
     readonly handleReaction: (reaction: InboundReaction) => Effect.Effect<void>;
     readonly runTurn: (message: TurnMessage) => Effect.Effect<void>;
-    readonly runTurnWithOutcome: (message: TurnMessage) => Effect.Effect<RunOutcome>;
+    readonly runTurnWithOutcome: (
+      message: TurnMessage,
+      delivery?: TurnDelivery,
+    ) => Effect.Effect<RunOutcome>;
     readonly recoverTurns: Effect.Effect<boolean>;
     readonly setConnection: (state: ConnectionState) => Effect.Effect<void>;
   }

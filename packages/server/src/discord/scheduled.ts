@@ -1,6 +1,8 @@
-import { ChannelType } from "discord.js";
-import { Context, DateTime, Effect, Layer } from "effect";
+import { ChannelType, SnowflakeUtil } from "discord.js";
+import { Context, DateTime, Effect, Layer, Option } from "effect";
 
+import { AppConfig } from "../config.ts";
+import { errorForLog } from "../logging.ts";
 import { formatThreadName } from "./format.ts";
 import { DiscordRouter } from "./router.ts";
 import { ChannelSessions } from "./sessions.ts";
@@ -15,10 +17,14 @@ const DAY_FORMAT = new Intl.DateTimeFormat("en-US", { month: "short", day: "nume
 
 export const scheduledTrigger = (name: string) => `${SCHEDULED_REACTION} ${name}`;
 
+export const scheduledAlertTrigger = (name: string, targetChannelId: string) =>
+  `${scheduledTrigger(name)} · <#${targetChannelId}>`;
+
 export const scheduledThreadName = (name: string, at: DateTime.Utc) =>
   formatThreadName(`${scheduledTrigger(name)} - ${DAY_FORMAT.format(DateTime.toDate(at))}`);
 
 const makeScheduledExecutor = Effect.gen(function* () {
+  const { discord } = yield* AppConfig;
   const transport = yield* DiscordTransport;
   const sessions = yield* ChannelSessions;
   const router = yield* DiscordRouter;
@@ -30,6 +36,31 @@ const makeScheduledExecutor = Effect.gen(function* () {
     yield* sessions.bindFresh(thread, prepared, "scheduled");
     return thread;
   });
+
+  const postAlertTrigger = (name: string, targetChannelId: string) => {
+    const { alertsChannelId } = discord;
+    if (alertsChannelId === undefined) {
+      return Effect.succeedNone;
+    }
+    return transport
+      .sendMessage(alertsChannelId, { content: scheduledAlertTrigger(name, targetChannelId) })
+      .pipe(
+        Effect.map((sent) => Option.some({ ...sent, alertsChannelId })),
+        Effect.catch((error) =>
+          Effect.logWarning(
+            "Could not post scheduled run trigger to the alerts channel",
+            errorForLog(error),
+          ).pipe(Effect.as(Option.none())),
+        ),
+      );
+  };
+
+  const resolveTarget = (channel: DiscordChannel, job: ScheduledJob) => {
+    if (job.threadMode === "new_thread") {
+      return openThread(channel, job);
+    }
+    return Effect.succeed(channel);
+  };
 
   const execute = Effect.fnUntraced(function* (
     job: ScheduledJob,
@@ -43,17 +74,32 @@ const makeScheduledExecutor = Effect.gen(function* () {
         message: `Channel ${channel.id} is not a text channel`,
       });
     }
-    const target = job.threadMode === "new_thread" ? yield* openThread(channel, job) : channel;
-    const sent = yield* transport.sendMessage(target.id, {
-      content: scheduledTrigger(job.name),
+    const target = yield* resolveTarget(channel, job);
+    const alertTrigger = yield* postAlertTrigger(job.name, target.id);
+    const now = yield* DateTime.now;
+    const trigger = Option.match(alertTrigger, {
+      onNone: () => ({
+        id: String(SnowflakeUtil.generate()),
+        createdTimestamp: DateTime.toEpochMillis(now),
+        statusTarget: null,
+      }),
+      onSome: (sent) => ({
+        id: sent.id,
+        createdTimestamp: sent.createdTimestamp,
+        statusTarget: { channelId: sent.alertsChannelId, messageId: sent.id },
+      }),
     });
-    yield* onTriggerSent(sent.id);
-    return yield* router.runTurnWithOutcome({
-      ...sent,
-      channel: target,
-      content: job.prompt,
-      attachments: [],
-    });
+    yield* onTriggerSent(trigger.id);
+    return yield* router.runTurnWithOutcome(
+      {
+        id: trigger.id,
+        channel: target,
+        content: job.prompt,
+        createdTimestamp: trigger.createdTimestamp,
+        attachments: [],
+      },
+      { replyTo: null, statusTarget: trigger.statusTarget, catchUp: false },
+    );
   });
 
   return {

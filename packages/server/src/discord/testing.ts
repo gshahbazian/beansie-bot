@@ -59,6 +59,7 @@ export class FakeDiscord {
   readonly deleted: Array<string> = [];
   failNextSend: ((payload: OutboundMessage) => boolean) | undefined;
   rejectReplies: DiscordError["reason"] | undefined;
+  rejectSends: DiscordError["reason"] | undefined;
   failNextHistoryFetch = false;
   rejectImageUploads = false;
   historyFetches = 0;
@@ -69,9 +70,9 @@ export class FakeDiscord {
     return String(this.#lastId);
   }
 
-  addChannel(name: string) {
+  addChannel(name: string, id = this.nextId()) {
     const channel: DiscordChannel = {
-      id: this.nextId(),
+      id,
       name,
       type: ChannelType.GuildText,
       parent: null,
@@ -180,6 +181,13 @@ export class FakeDiscord {
 
   readonly #maybeFailSend = (payload: OutboundMessage) =>
     Effect.suspend(() => {
+      if (this.rejectSends !== undefined) {
+        return new DiscordError({
+          operation: "sendMessage",
+          reason: this.rejectSends,
+          message: "Discord rejected the message",
+        });
+      }
       if (payload.replyTo !== undefined && this.rejectReplies !== undefined) {
         return new DiscordError({
           operation: "sendMessage",

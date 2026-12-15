@@ -279,9 +279,13 @@ describe("SchedulerService", () => {
     await runScoped(program);
   }, 20_000);
 
-  it("runs a due job in a fresh thread through a full turn and records real outcomes", async () => {
+  it("runs a due job triggerless in chat, logs triggers to alerts, and records real outcomes", async () => {
+    const alertsChannelId = "999999999999999991";
     const program = Effect.gen(function* () {
-      const { baseDir, discord, faux, layer } = yield* setupDiscord();
+      const { baseDir, discord, faux, layer } = yield* setupDiscord({
+        DISCORD_ALERTS_CHANNEL_ID: alertsChannelId,
+      });
+      const alerts = discord.addChannel("alerts", alertsChannelId);
       const general = discord.addChannel("general");
       const ops = discord.addChannel("ops");
       const failure = fauxAssistantMessage("", { stopReason: "error", errorMessage: "boom" });
@@ -308,11 +312,15 @@ describe("SchedulerService", () => {
           (channel) => channel.parent?.id === general.id,
         );
         expect(thread?.name).toMatch(/^⏰ digest - [A-Z][a-z]{2} \d{1,2}$/u);
-        const [trigger, reply] = discord.botMessages(thread ?? general);
-        expect(trigger?.content).toBe("⏰ digest");
+        const [reply] = discord.botMessages(thread ?? general);
+        expect(discord.botMessages(thread ?? general)).toHaveLength(1);
         expect(reply?.content).toBe("large heard [Summarize what changed overnight]");
+        expect(reply?.replyTo).toBeUndefined();
+        const [alertTrigger] = discord.botMessages(alerts);
+        expect(alertTrigger?.content).toBe(`⏰ digest · <#${thread?.id ?? ""}>`);
+        expect([...(alertTrigger?.reactions ?? [])]).toEqual(["✅"]);
         const record = yield* Effect.flatMap(GatewayDb, (db) =>
-          db.getMessageByDiscordId(trigger?.id ?? ""),
+          db.getMessageByDiscordId(alertTrigger?.id ?? ""),
         );
         const triggerRecord = Option.getOrThrow(record);
         expect(triggerRecord.contentText).toBe("Summarize what changed overnight");
@@ -325,16 +333,35 @@ describe("SchedulerService", () => {
         });
         expect(discord.botMessages(general)).toEqual([]);
 
+        faux.setResponses([fauxAssistantMessage("NO_REPLY")]);
+        const silent = yield* addDueJob({
+          discordChannelId: general.id,
+          name: "quiet",
+          threadMode: "channel",
+        });
+        yield* scheduler.pollDue;
+        const quietDone = yield* waitForJob(silent.id, (job) => job.lastStatus !== "running");
+        expect(quietDone).toMatchObject({ lastStatus: "completed", activeMessageId: null });
+        expect(discord.botMessages(general)).toEqual([]);
+        const silentAlert = discord.botMessages(alerts).at(-1);
+        expect(silentAlert?.content).toBe(`⏰ quiet · <#${general.id}>`);
+        expect([...(silentAlert?.reactions ?? [])]).toEqual(["✅"]);
+
         faux.setResponses([failure, failure, failure]);
         const failing = yield* addDueJob({ discordChannelId: ops.id, threadMode: "channel" });
         yield* scheduler.pollDue;
         const failed = yield* waitForJob(failing.id, (job) => job.lastStatus !== "running");
         expect(failed).toMatchObject({ lastStatus: "failed", lastError: "failed" });
-        const [posted] = discord.botMessages(ops);
-        expect(posted?.content).toBe("⏰ digest");
+        const [errorNotice] = discord.botMessages(ops);
+        expect(discord.botMessages(ops)).toHaveLength(1);
+        expect(errorNotice?.content).toContain("boom");
+        expect(errorNotice?.replyTo).toBeUndefined();
+        const failedAlert = discord.botMessages(alerts).at(-1);
+        expect(failedAlert?.content).toBe(`⏰ digest · <#${ops.id}>`);
+        expect([...(failedAlert?.reactions ?? [])]).toEqual(["❌"]);
 
         faux.setResponses([echoPrompts]);
-        discord.rejectReplies = "disabled";
+        discord.rejectSends = "disabled";
         const rejecting = yield* addDueJob({ discordChannelId: ops.id, threadMode: "channel" });
         yield* scheduler.pollDue;
         const undelivered = yield* waitForJob(rejecting.id, (job) => job.lastStatus !== "running");
@@ -343,7 +370,7 @@ describe("SchedulerService", () => {
           lastError: "undelivered",
           activeMessageId: null,
         });
-        discord.rejectReplies = undefined;
+        discord.rejectSends = undefined;
 
         const orphan = yield* addDueJob({ discordChannelId: ops.id, threadMode: "channel" });
         discord.channels.delete(ops.id);
@@ -359,8 +386,12 @@ describe("SchedulerService", () => {
   }, 20_000);
 
   it("reconciles interrupted runs on restart and lets turn recovery settle the rest", async () => {
+    const alertsChannelId = "999999999999999992";
     const program = Effect.gen(function* () {
-      const { discord, faux, layer } = yield* setupDiscord();
+      const { discord, faux, layer } = yield* setupDiscord({
+        DISCORD_ALERTS_CHANNEL_ID: alertsChannelId,
+      });
+      const alerts = discord.addChannel("alerts", alertsChannelId);
       const general = discord.addChannel("general");
       const ops = discord.addChannel("ops");
       faux.setResponses([longAnswer(20_000), longAnswer(20_000)]);
@@ -375,13 +406,12 @@ describe("SchedulerService", () => {
         const claimedAt = yield* DateTime.now;
         yield* Effect.flatMap(GatewayDb, (db) => db.claimManualScheduledJob(pending.id, claimedAt));
         yield* scheduler.pollDue;
-        yield* waitUntil(() => discord.botMessages(general).length === 2);
-        yield* waitUntil(() => discord.botMessages(ops).length === 2);
+        yield* waitUntil(() => discord.botMessages(general).length === 1);
+        yield* waitUntil(() => discord.botMessages(ops).length === 1);
         return { kept: kept.id, deleted: deleted.id, pending: pending.id };
       }).pipe(Effect.scoped, Effect.provide(layer));
 
-      const [deletedTrigger] = discord.botMessages(ops);
-      discord.messages.delete(deletedTrigger?.id ?? "");
+      discord.channels.delete(ops.id);
       faux.setResponses([echoPrompts, echoPrompts, echoPrompts]);
 
       yield* Effect.gen(function* () {
@@ -405,7 +435,7 @@ describe("SchedulerService", () => {
           nextRunAt: null,
         });
         yield* db.claimManualScheduledJob(unsubmitted.id, yield* DateTime.now);
-        const trigger = discord.send(general, { content: "⏰ digest" });
+        const trigger = discord.send(alerts, { content: `⏰ digest · <#${general.id}>` });
         yield* db.setScheduledJobActiveMessage(unsubmitted.id, trigger.id);
         yield* db.admitTurn({
           discordMessageId: trigger.id,
@@ -416,9 +446,10 @@ describe("SchedulerService", () => {
         yield* recoverTurns;
         const recovered = yield* waitForJob(unsubmitted.id, (job) => job.lastStatus !== "running");
         expect(recovered).toMatchObject({ lastStatus: "completed" });
-        expect(discord.replyTo(trigger)?.content).toBe(
+        expect(discord.botMessages(general).at(-1)?.content).toBe(
           "small heard [Summarize what changed overnight]",
         );
+        expect([...trigger.reactions]).toEqual(["✅"]);
         expect(yield* getJob(ids.deleted)).toMatchObject({
           lastStatus: "failed",
           lastError: "message_deleted",

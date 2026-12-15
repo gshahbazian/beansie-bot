@@ -40,9 +40,15 @@ const REACTIONS = {
 
 export type TurnOutcome = "completed" | "stopped" | "failed" | "interrupted";
 
-export interface ReplyTurn {
+export interface MessageTarget {
   readonly channelId: string;
   readonly messageId: string;
+}
+
+export interface ReplyTurn {
+  readonly channelId: string;
+  readonly replyTo: string | null;
+  readonly statusTarget: MessageTarget | null;
   readonly replyMessageId: string | null;
   readonly events: Stream.Stream<TurnEvent, PiDurableError>;
 }
@@ -66,8 +72,6 @@ interface Preview {
   readonly text: string;
   readonly replaceNext: boolean;
 }
-
-type MessageTarget = Pick<ReplyTurn, "channelId" | "messageId">;
 
 export const retryDelivery = <A, E, R>(write: Effect.Effect<A, E, R>) =>
   Effect.retry(write, {
@@ -95,20 +99,33 @@ const imagesWithinBudget = (part: ReplyPart, images: ReadonlyArray<TurnImage>) =
   return fitting;
 };
 
+export const withReplyTo = (payload: OutboundMessage, replyTo: string | null): OutboundMessage => {
+  if (replyTo === null) {
+    return payload;
+  }
+  return { ...payload, replyTo };
+};
+
 export const react = Effect.fnUntraced(function* (
-  { channelId, messageId }: MessageTarget,
+  target: MessageTarget | null,
   reaction: keyof typeof REACTIONS,
 ) {
+  if (target === null) {
+    return;
+  }
   const transport = yield* DiscordTransport;
   yield* transport
-    .addReaction(channelId, messageId, REACTIONS[reaction])
+    .addReaction(target.channelId, target.messageId, REACTIONS[reaction])
     .pipe(Effect.catch((error) => Effect.logDebug("Could not react", errorForLog(error))));
 });
 
-const clearProgress = Effect.fnUntraced(function* ({ channelId, messageId }: MessageTarget) {
+const clearProgress = Effect.fnUntraced(function* (target: MessageTarget | null) {
+  if (target === null) {
+    return;
+  }
   const transport = yield* DiscordTransport;
   yield* Effect.forEach([REACTIONS.admitted, REACTIONS.working], (emoji) =>
-    Effect.ignore(transport.removeReaction(channelId, messageId, emoji)),
+    Effect.ignore(transport.removeReaction(target.channelId, target.messageId, emoji)),
   );
 });
 
@@ -116,7 +133,7 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
   turn: ReplyTurn,
   recorder: TurnRecorder,
 ) {
-  const { channelId, messageId } = turn;
+  const { channelId, replyTo, statusTarget } = turn;
   const transport = yield* DiscordTransport;
   const replyId = yield* Ref.make(turn.replyMessageId);
   const preview = yield* Ref.make<Preview>({ text: "", replaceNext: false });
@@ -141,7 +158,7 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
     if (Option.isSome(edited)) {
       return edited.value;
     }
-    const sent = yield* transport.sendMessage(channelId, { ...payload, replyTo: messageId });
+    const sent = yield* transport.sendMessage(channelId, withReplyTo(payload, replyTo));
     yield* Ref.set(replyId, sent.id);
     yield* recorder.replyCreated(sent.id);
     return sent;
@@ -179,7 +196,7 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
   const showToolUse = Effect.gen(function* () {
     yield* replaceOnNextDelta;
     if (!(yield* Ref.getAndSet(hasUsedTools, true))) {
-      yield* react(turn, "working");
+      yield* react(statusTarget, "working");
     }
   });
 
@@ -301,18 +318,18 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
     }
     if (error.reason === "turn_aborted") {
       yield* endWithNotice("_(stopped)_", "Stopped.");
-      yield* clearProgress(turn);
+      yield* clearProgress(statusTarget);
       return "stopped" as const;
     }
     yield* Effect.logWarning("Discord turn failed", { reason: error.reason }, errorForLog(error));
     const notice = formatErrorNotice(error.message);
     yield* endWithNotice(notice, notice);
-    yield* react(turn, "failed");
-    yield* clearProgress(turn);
+    yield* react(statusTarget, "failed");
+    yield* clearProgress(statusTarget);
     return "failed" as const;
   });
 
-  yield* react(turn, "admitted");
+  yield* react(statusTarget, "admitted");
   const settled = yield* settle.pipe(Effect.catchTag("PiDurableError", Effect.succeed));
   if (settled instanceof PiDurableError) {
     return yield* finishUnanswered(settled);
@@ -322,7 +339,7 @@ export const streamTurn = Effect.fn("streamTurn")(function* (
   } else {
     yield* deliverAnswer(settled.entryId, settled.text);
   }
-  yield* react(turn, "completed");
-  yield* clearProgress(turn);
+  yield* react(statusTarget, "completed");
+  yield* clearProgress(statusTarget);
   return "completed" as const;
 });

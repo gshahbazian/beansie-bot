@@ -1,6 +1,6 @@
 # 0019. Post a short trigger for scheduled jobs
 
-Status: Accepted  
+Status: Superseded by [0028](0028-run-scheduled-jobs-triggerless-and-log-to-alerts.md)  
 Date: 2026-12-12
 
 ## Context

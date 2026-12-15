@@ -1,6 +1,7 @@
 # 0016. Supervise the server with a user LaunchAgent
 
-Status: Accepted, amended by [0018](0018-run-production-from-its-own-checkout.md) and [0020](0020-give-the-service-the-login-shell-path.md)  
+Status: Amended by [0018](0018-run-production-from-its-own-checkout.md) and [0020](0020-give-the-service-the-login-shell-path.md). Direct Node launch superseded by [0027](0027-launch-beansie-as-a-signed-macos-app.md).
+
 Date: 2026-12-10
 
 ## Context

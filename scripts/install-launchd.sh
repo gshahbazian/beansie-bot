@@ -6,6 +6,7 @@ LABEL="com.beansie-bot.server"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(realpath "$SCRIPT_DIR/..")"
 TEMPLATE="$REPO_ROOT/launchd/$LABEL.plist.template"
+APP="$HOME/Applications/Beansie.app"
 AGENTS_DIR="$HOME/Library/LaunchAgents"
 LOGS_DIR="$HOME/Library/Logs"
 TARGET="$AGENTS_DIR/$LABEL.plist"
@@ -17,7 +18,8 @@ usage() {
   cat <<USAGE
 Usage: scripts/install-launchd.sh [--dry-run | --uninstall]
 
-  (no flag)    Render, validate, and (re)install the $LABEL LaunchAgent.
+  (no flag)    Build and sign Beansie.app and install the $LABEL LaunchAgent.
+               Set IDENTITY if there isn't exactly one Apple Development identity.
   --dry-run    Render and validate the plist, print it, and change nothing.
   --uninstall  Stop the LaunchAgent and remove its plist.
 USAGE
@@ -119,7 +121,6 @@ done < <(compgen -e | grep '^OTEL_' | sort || true)
 render() {
   sed \
     -e "s|__PATH__|$(sed_replacement "$service_path")|g" \
-    -e "s|__NODE_BIN__|$(sed_replacement "$NODE_BIN")|g" \
     -e "s|__REPO_ROOT__|$(sed_replacement "$REPO_ROOT")|g" \
     -e "s|__HOME__|$(sed_replacement "$HOME")|g" \
     "$TEMPLATE" |
@@ -137,15 +138,66 @@ if [ "$mode" = "dry-run" ]; then
   exit 0
 fi
 
-mkdir -p "$AGENTS_DIR" "$LOGS_DIR"
-rendered="$(mktemp "$AGENTS_DIR/.$LABEL.XXXXXX")"
-trap 'rm -f "$rendered"' EXIT
-render "$rendered"
+if [ "${IDENTITY:-}" = "-" ]; then
+  echo "The LaunchAgent requires a persistent signing identity." >&2
+  exit 1
+fi
+mkdir -p "$AGENTS_DIR" "$LOGS_DIR" "$HOME/Applications"
+stage="$(mktemp -d "$HOME/Applications/.beansie-install.XXXXXX")"
+cleanup() {
+  if [ -d "$stage/previous.app" ] && [ ! -d "$APP" ]; then
+    echo "Previous app preserved at $stage/previous.app" >&2
+    return
+  fi
+  rm -rf "$stage"
+}
+trap cleanup EXIT
+render "$stage/agent.plist"
+"$SCRIPT_DIR/build-launcher.sh" "$stage/Beansie.app" "$REPO_ROOT" "$NODE_BIN"
 
+replace=true
+if [ -e "$APP" ] || [ -L "$APP" ]; then
+  if [ -L "$APP" ] || ! codesign --verify --strict -R="identifier \"$LABEL\"" "$APP"; then
+    echo "Refusing to replace an unrecognized app at $APP." >&2
+    exit 1
+  fi
+  requirement="$(codesign -d -r- "$APP" 2>&1 | sed -n 's/^designated => //p')"
+  if [ -z "$requirement" ] || ! codesign --verify -R="$requirement" "$stage/Beansie.app"; then
+    echo "New signature does not match the installed Beansie identity. Check IDENTITY." >&2
+    exit 1
+  fi
+  if cmp -s "$APP/Contents/Info.plist" "$stage/Beansie.app/Contents/Info.plist"; then
+    replace=false
+  fi
+fi
+
+was_loaded=false
+if launchctl print "$SERVICE" >/dev/null 2>&1; then was_loaded=true; fi
+if [ -f "$TARGET" ]; then cp -p "$TARGET" "$stage/previous.plist"; fi
 stop_service
-mv -f "$rendered" "$TARGET"
+rollback() {
+  trap - ERR
+  if "$replace" && [ ! -d "$stage/Beansie.app" ]; then
+    mv "$APP" "$stage/failed.app"
+  fi
+  if [ -d "$stage/previous.app" ]; then mv "$stage/previous.app" "$APP"; fi
+  if [ -f "$stage/previous.plist" ]; then
+    mv -f "$stage/previous.plist" "$TARGET"
+    if "$was_loaded"; then launchctl bootstrap "$DOMAIN" "$TARGET"; fi
+  else
+    rm -f "$TARGET"
+  fi
+  exit 1
+}
+trap rollback ERR
+if "$replace"; then
+  if [ -d "$APP" ]; then mv "$APP" "$stage/previous.app"; fi
+  mv "$stage/Beansie.app" "$APP"
+fi
+mv -f "$stage/agent.plist" "$TARGET"
 launchctl enable "$SERVICE"
 launchctl bootstrap "$DOMAIN" "$TARGET"
+trap - ERR
 
 cat <<CHECKLIST
 Installed $LABEL ($TARGET).
@@ -155,9 +207,9 @@ One-time macOS host checklist:
   1. Keep Discord and provider settings in ~/.config/beansie-bot/config.yaml (or set CONFIG_PATH
      before installing), since launchd does not load your shell profile.
   2. Keep the Mac mini awake: sudo pmset -a sleep 0 disksleep 0 autorestart 1
-  3. Grant Full Disk Access to $NODE_BIN in System Settings -> Privacy & Security ->
-     Full Disk Access, and confirm "Allow in the Background" under Login Items. Re-run this
-     script after upgrading Node.
+  3. Grant Full Disk Access to $APP in System Settings -> Privacy & Security ->
+     Full Disk Access. Run scripts/beansie restart after granting access. Confirm "Allow in
+     the Background" under Login Items. Re-run setup after upgrading Node.
   4. A user LaunchAgent ($DOMAIN) starts at GUI login, which OpenCode Browse's browser
      extension needs. Unattended recovery after a power cut requires Automatic Login (which
      requires FileVault off); with FileVault on, log in manually after an outage.

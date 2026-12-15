@@ -122,7 +122,9 @@ pnpm dev
 
 Check health from another shell with `curl http://127.0.0.1:4242/health`. Use `pnpm start` to run without a file watcher.
 
-On the Mac mini, production runs from its own clone of `main` at `~/.beansie-bot`, not from your development checkout. Set up config and model credentials first, then run `setup`. It clones the repo, installs dependencies, and installs the user LaunchAgent from that clone. `launchd` starts Node directly with a stable path and does not load shell profiles. The installer copies your login shell's `PATH` into the agent, with Node's bin directory first, and passes through `CONFIG_PATH` and `OTEL_*` values when present. Re-run `setup` after changing `PATH` in your dotfiles.
+On the Mac mini, production runs from its own clone of `main` at `~/.beansie-bot`, not from your development checkout. Set up config and model credentials first, then run `setup`. It clones the repo, installs dependencies, builds and signs `~/Applications/Beansie.app`, and installs the user LaunchAgent from that clone. The agent starts the native app, which launches Node and forwards shutdown signals. The installer copies your login shell's `PATH` into the agent, with Node's bin directory first, and passes through `CONFIG_PATH` and `OTEL_*` values when present. Re-run `setup` after changing `PATH` in your dotfiles.
+
+Setup requires the Xcode command line tools and a signing certificate with its private key. The installer selects a single Apple Development identity automatically. If you have more than one, run `security find-identity -v -p codesigning` and use `IDENTITY="<certificate hash>" ./scripts/beansie setup`. Keep the same signing identity across builds. Re-run setup once to migrate an existing installation from direct Node launch. Routine deploys leave the signed launcher alone.
 
 ```sh
 ./scripts/beansie setup
@@ -139,3 +141,13 @@ On the Mac mini, production runs from its own clone of `main` at `~/.beansie-bot
 The CLI providers leave saved Agy conversations under `~/.gemini/antigravity-cli`. Run `./scripts/clean-cruft.sh` to delete the ones beansie recorded, or add `--dry-run` to preview.
 
 The LaunchAgent starts at GUI login and writes stdout and stderr to `~/Library/Logs/beansie-bot.*.log`. The installer prints the Mac setup checklist for sleep, Full Disk Access, and login after a reboot. Reinstall after changing the Node path.
+
+### Full Disk Access
+
+For protected files such as the Messages database, open System Settings → Privacy & Security → Full Disk Access. Click +, press Command-Shift-G and enter `~/Applications/Beansie.app`. Enable Beansie and run `./scripts/beansie restart`. Leave the shared Node binary off. This grants broad access to the server and potentially the tools it launches. Only grant it if you trust the code and clients that can run commands through Beansie.
+
+To verify the permission without exposing conversations, ask Beansie in Discord to run the following command and report only the exit status. It opens the database read-only and immediately closes it without reading any rows. Exit status 0 means the open succeeded. A command in Terminal or `scripts/beansie try` tests a different launch context.
+
+```sh
+node -e 'const fs = require("node:fs"); fs.closeSync(fs.openSync(process.env.HOME + "/Library/Messages/chat.db", "r"))'
+```

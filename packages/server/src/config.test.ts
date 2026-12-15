@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { NodeServices } from "@effect/platform-node";
@@ -191,6 +191,8 @@ describe("install-launchd.sh", () => {
         expect(result.status).toBe(0);
         expect(result.stderr).toContain(": OK");
         expect(result.stdout).toContain("<string>com.beansie-bot.server</string>");
+        expect(result.stdout).toContain(`${home}/Applications/Beansie.app/Contents/MacOS/Beansie`);
+        expect(result.stdout).toContain("<key>AssociatedBundleIdentifiers</key>");
         expect(result.stdout).toContain("<string>~/beansie &amp; &lt;bot&gt;.yaml</string>");
         expect(result.stdout).not.toContain("__");
         expect(existsSync(`${home}/Library`)).toBe(false);
@@ -198,5 +200,47 @@ describe("install-launchd.sh", () => {
         rmSync(home, { recursive: true, force: true });
       }
     },
+  );
+
+  it.skipIf(process.platform !== "darwin")(
+    "launches the pinned server and waits for its graceful shutdown",
+    () => {
+      const dir = mkdtempSync(`${tmpdir()}/beansie launcher-`);
+      const app = `${dir}/Beansie.app`;
+      try {
+        mkdirSync(`${dir}/packages/server/src`, { recursive: true });
+        symlinkSync(
+          fileURLToPath(new URL("../../../node_modules", import.meta.url)),
+          `${dir}/node_modules`,
+        );
+        writeFileSync(
+          `${dir}/packages/server/src/index.ts`,
+          `
+          process.on("SIGTERM", () => {
+            console.log(process.env.CONFIG_PATH);
+            process.exit(23);
+          });
+          setTimeout(() => process.exit(1), 5000);
+          process.kill(process.ppid, "SIGTERM");
+        `,
+        );
+        const build = spawnSync(
+          fileURLToPath(new URL("../../../scripts/build-launcher.sh", import.meta.url)),
+          [app, dir, process.execPath],
+          { encoding: "utf8", env: { ...process.env, IDENTITY: "-" } },
+        );
+        expect(build.status, build.stderr).toBe(0);
+        const result = spawnSync(`${app}/Contents/MacOS/Beansie`, [], {
+          encoding: "utf8",
+          timeout: 10_000,
+          env: { ...process.env, CONFIG_PATH: "test.yaml", NODE_OPTIONS: "--invalid-option" },
+        });
+        expect(result.status, result.stderr).toBe(23);
+        expect(result.stdout.trim()).toBe("test.yaml");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    30_000,
   );
 });

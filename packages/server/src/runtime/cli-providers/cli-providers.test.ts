@@ -535,7 +535,7 @@ describe("CLI providers", () => {
     );
   }, 15_000);
 
-  it("keeps a final answer that differs from the streamed preamble", async () => {
+  it("keeps a streamed preamble only when no tool ran", async () => {
     const message = await finalMessage(claudeCliProvider, [
       CLAUDE_PREAMBLE,
       { type: "result", result: "The answer." },
@@ -544,6 +544,18 @@ describe("CLI providers", () => {
     expect(message).toMatchObject({
       stopReason: "stop",
       content: [{ text: "Checking." }, { text: "The answer." }],
+    });
+
+    const afterTools = await finalMessage(
+      claudeCliProvider,
+      [CLAUDE_PREAMBLE, CLAUDE_TOOL_USE, { type: "result", result: "NO_REPLY" }],
+      0,
+      toolContext,
+    );
+
+    expect(afterTools).toMatchObject({
+      stopReason: "stop",
+      content: [{ text: "NO_REPLY" }],
     });
   });
 

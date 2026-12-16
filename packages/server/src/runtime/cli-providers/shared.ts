@@ -454,7 +454,11 @@ class MessageWriter {
       );
     }
 
-    this.#reconcileFinalText(finished?.text ?? "");
+    let streamedFrom = 0;
+    if (failure === undefined) {
+      streamedFrom = this.#answerStart;
+    }
+    this.#reconcileFinalText(finished?.text ?? "", streamedFrom);
     if (failure === undefined) {
       this.#keepAnswerAfterTools();
       this.#finish(finished?.reason ?? "stop");
@@ -469,7 +473,7 @@ class MessageWriter {
   }
 
   #keepAnswerAfterTools() {
-    if (this.#toolsEnabled || this.#answerStart === 0) {
+    if (this.#answerStart === 0) {
       return;
     }
     const answer = this.#message.content.slice(this.#answerStart);
@@ -477,7 +481,10 @@ class MessageWriter {
       return;
     }
     this.#closeBlock();
-    this.#message.content = answer;
+    const priorThinking = this.#message.content
+      .slice(0, this.#answerStart)
+      .filter((block) => block.type === "thinking");
+    this.#message.content = [...priorThinking, ...answer];
   }
 
   #findFailure(exit: Exit.Exit<void, CliProcessError>): CliFailure | undefined {
@@ -496,22 +503,22 @@ class MessageWriter {
     return undefined;
   }
 
-  #reconcileFinalText(finalText: string) {
+  #reconcileFinalText(finalText: string, streamedFrom: number) {
     const open = this.#open;
     if (open?.type === "text" && finalText.startsWith(open.text)) {
       this.#appendText(finalText.slice(open.text.length));
       return;
     }
-    if (!this.#alreadyStreamed(finalText)) {
+    if (!this.#alreadyStreamed(finalText, streamedFrom)) {
       this.#closeBlock();
       this.#appendText(finalText);
     }
   }
 
-  #alreadyStreamed(finalText: string) {
+  #alreadyStreamed(finalText: string, fromIndex: number) {
     const expected = withoutWhitespace(finalText);
     let streamed = "";
-    for (const block of this.#message.content.toReversed()) {
+    for (const block of this.#message.content.slice(fromIndex).toReversed()) {
       if (streamed === expected) {
         return true;
       }
